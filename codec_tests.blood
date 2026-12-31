@@ -1,0 +1,742 @@
+/// Tests for `HeaderBlock` / `HeaderBBox` (`header.blood`) and `PrimitiveBlock`,
+/// `StringTable`, `Node`, `DenseNodes` + `DenseInfo`, `Way` + `LocationsOnWays`,
+/// `Relation`, `ChangeSet`, `OsmRawElementIter`, and `OsmReader` (`primitive.blood`).
+namespace osmpbf
+
+test "header_block_bbox_features_and_replication_metadata" {
+    let req: Vec<str> = Vec.new()
+    req.push("OsmSchema-V0.6")
+    req.push("DenseNodes")
+    req.push("HistoricalInformation")
+    let opt: Vec<str> = Vec.new()
+    opt.push("LocationsOnWays")
+    opt.push("Sort.Type_then_ID")
+
+    let inp: HeaderBlockInput = HeaderBlockInput {
+        bbox: .Some(HeaderBBox {
+            left: -46_800_000_000i64,
+            right: -46_350_000_000i64,
+            top: -23_400_000_000i64,
+            bottom: -23_800_000_000i64,
+        }),
+        required_features: move req,
+        optional_features: move opt,
+        writing_program: .Some("blood-osmpbf-test"),
+        source: .Some("https://planet.openstreetmap.org"),
+        osmosis_replication_timestamp: .Some(1_767_139_200i64),
+        osmosis_replication_sequence_number: .Some(6_450_123i64),
+        osmosis_replication_base_url: .Some("https://planet.openstreetmap.org/replication/minute"),
+    }
+
+    let raw: Vec<u8> = encode_header_block(inp)
+    let hv: HeaderBlockView = HeaderBlockView.parse(raw.view_of())?
+
+    let .Some(bb) = hv.bbox else { assert false; return }
+    assert bb.left == -46_800_000_000i64
+    assert bb.right == -46_350_000_000i64
+    assert bb.top == -23_400_000_000i64
+    assert bb.bottom == -23_800_000_000i64
+    assert bb.left_deg() < -46.79f64 && bb.left_deg() > -46.81f64
+    assert bb.right_deg() < -46.34f64 && bb.right_deg() > -46.36f64
+
+    assert hv.required_features_count == 3u64
+    assert hv.optional_features_count == 2u64
+    assert hv.has_required_feature("OsmSchema-V0.6")?
+    assert hv.has_required_feature("DenseNodes")?
+    assert hv.has_required_feature("HistoricalInformation")?
+    assert !hv.has_required_feature("UnknownFeature")?
+    assert hv.has_optional_feature("LocationsOnWays")?
+    assert hv.has_optional_feature("Sort.Type_then_ID")?
+    assert hv.has_writing_program && bytes_eq_str(hv.writing_program_bytes, "blood-osmpbf-test")
+    assert hv.has_source && bytes_eq_str(hv.source_bytes, "https://planet.openstreetmap.org")
+    assert hv.osmosis_replication_timestamp == .Some(1_767_139_200i64)
+    assert hv.osmosis_replication_sequence_number == .Some(6_450_123i64)
+    assert hv.has_osmosis_replication_base_url
+
+    let owned: HeaderBlock = hv.to_owned()?
+    assert owned.required_features.len() == 3u64
+    assert owned.optional_features.len() == 2u64
+    assert owned.writing_program == .Some("blood-osmpbf-test")
+    assert owned.osmosis_replication_base_url == .Some("https://planet.openstreetmap.org/replication/minute")
+}
+
+test "header_bbox_missing_required_field_rejected" {
+    let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_sint64(mut bb, 1u32, -100i64)
+    proto_write_sint64(mut bb, 2u32, 100i64)
+    proto_write_sint64(mut bb, 3u32, 50i64)
+    // field 4 (bottom) intentionally omitted
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut hb, 1u32, bb.view_of())
+
+    let got_missing: bool = try {
+        let _ = HeaderBlockView.parse(hb.view_of())?
+        false
+    } catch {
+        OsmError.MissingRequiredField { field_id: 4u32 } => true,
+        _ => ?,
+    }
+    assert got_missing
+}
+
+test "primitive_block_custom_granularity_and_offsets" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    b.granularity = 1000i32
+    b.lat_offset = -23_000_000_000i64
+    b.lon_offset = -46_000_000_000i64
+    b.date_granularity = 2000i32
+
+    let nodes: Vec<NodeInput> = Vec.new()
+    let tags: Vec<TagInput> = Vec.new()
+    tags.push(TagInput.new("amenity", "cafe"))
+    let info: InfoInput = InfoInput {
+        version: 3i32,
+        raw_timestamp: 500_000i64,
+        changeset: 77_001i64,
+        uid: 42i32,
+        user: "mapper_sp",
+        visible: .Some(false),
+    }
+    nodes.push(NodeInput {
+        id: -9001i64,
+        raw_lat: -561_414i64,
+        raw_lon: -655_881i64,
+        tags: move tags,
+        info: .Some(move info),
+    })
+    b.add_nodes(nodes.view_of())?
+
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    assert pv.granularity == 1000i32
+    assert pv.lat_offset == -23_000_000_000i64
+    assert pv.lon_offset == -46_000_000_000i64
+    assert pv.date_granularity == 2000i32
+
+    let offs: [u32; 32] = [0u32; 32]
+    let lens: [u32; 32] = [0u32; 32]
+    let st_len: u64 = index_string_table_utf8_into(pv.stringtable_raw, mut offs, mut lens, OsmLimits.default())?
+    let st: StringTableIndex = StringTableIndex.from_slices(pv.stringtable_raw, offs, lens, st_len)
+    assert st.get_str(0u64)? == ""
+
+    let groups: PrimitiveGroupIter = pv.groups()
+    let .Some(g0) = groups.next()? else { assert false; return }
+    let nit: GroupNodeIter = g0.nodes()
+    let .Some(n0) = nit.next()? else { assert false; return }
+    assert n0.id == -9001i64
+    assert n0.nano_lat(pv)? == -23_561_414_000i64
+    assert n0.nano_lon(pv)? == -46_655_881_000i64
+    assert n0.lat_deg(pv)? < -23.5614f64 && n0.lat_deg(pv)? > -23.5615f64
+
+    let .Some(iv) = n0.info else { assert false; return }
+    assert iv.version == .Some(3i32)
+    assert iv.milli_timestamp(pv.date_granularity)? == .Some(1_000_000_000i64)
+    assert iv.changeset == .Some(77_001i64)
+    assert iv.uid == .Some(42i32)
+    assert iv.deleted() && !iv.visible
+    let .Some(usid) = iv.user_sid else { assert false; return }
+    assert st.get_str(usid.to_u64())? == "mapper_sp"
+
+    let tit: RawTagIter = n0.raw_tags()
+    let .Some((ks, vs)) = tit.next()? else { assert false; return }
+    assert st.get_str(ks.to_u64())? == "amenity"
+    assert st.get_str(vs.to_u64())? == "cafe"
+    assert tit.next()? is .None
+}
+
+test "dense_nodes_delta_keys_vals_mixed_tags_and_dense_info" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let dns: Vec<DenseNodeInput> = Vec.new()
+
+    // Node 0: no tags, visible=true
+    dns.push(DenseNodeInput {
+        id: 105i64,
+        raw_lat: 521_224_031i64,
+        raw_lon: 116_284_017i64,
+        tags: Vec.new(),
+        info: .Some(InfoInput {
+            version: 1i32, raw_timestamp: 1_049_522_828i64, changeset: 10i64,
+            uid: 17i32, user: "alice", visible: .Some(true),
+        }),
+    })
+
+    // Node 1: 2 tags (including empty value ""), negative delta lat/lon, visible=false
+    let t1: Vec<TagInput> = Vec.new()
+    t1.push(TagInput.new("highway", "traffic_signals"))
+    t1.push(TagInput.new("note", ""))
+    dns.push(DenseNodeInput {
+        id: 106i64,
+        raw_lat: 521_199_235i64,
+        raw_lon: 116_256_446i64,
+        tags: move t1,
+        info: .Some(InfoInput {
+            version: 2i32, raw_timestamp: 1_049_522_829i64, changeset: 12i64,
+            uid: 15i32, user: "bob", visible: .Some(false),
+        }),
+    })
+
+    // Node 2: 0 tags again (consecutive 0 delimiter), negative delta id (id drops from 106 -> 99)
+    dns.push(DenseNodeInput {
+        id: 99i64,
+        raw_lat: 521_198_991i64,
+        raw_lon: 116_310_192i64,
+        tags: Vec.new(),
+        info: .Some(InfoInput {
+            version: 5i32, raw_timestamp: 1_049_522_820i64, changeset: 9i64,
+            uid: 17i32, user: "alice", visible: .Some(true),
+        }),
+    })
+
+    // Node 3: 3 tags
+    let t3: Vec<TagInput> = Vec.new()
+    t3.push(TagInput.new("name", "Central Plaza"))
+    t3.push(TagInput.new("amenity", "fountain"))
+    t3.push(TagInput.new("lit", "yes"))
+    dns.push(DenseNodeInput {
+        id: 5000i64,
+        raw_lat: -235_614_140i64,
+        raw_lon: -466_558_810i64,
+        tags: move t3,
+        info: .Some(InfoInput {
+            version: 1i32, raw_timestamp: 1_049_522_900i64, changeset: 100i64,
+            uid: 99i32, user: "carol", visible: .Some(true),
+        }),
+    })
+
+    b.add_dense_nodes(dns.view_of())?
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    let ost: OwnedStringTable = OwnedStringTable.parse(pv.stringtable_raw, OsmLimits.default())?
+    let st: StringTableIndex = ost.as_index()
+
+    let groups: PrimitiveGroupIter = pv.groups()
+    let .Some(g0) = groups.next()? else { assert false; return }
+    let dit: DenseNodeIter = g0.dense_nodes()?
+
+    // Node 0
+    let .Some(n0) = dit.next()? else { assert false; return }
+    assert n0.id == 105i64 && n0.nano_lat(pv)? == 52_122_403_100i64 && n0.decimicro_lon(pv)? == 116_284_017i32
+    let r0: DenseRawTagIter = n0.raw_tags()
+    assert r0.next()? is .None
+    let .Some(i0) = n0.info else { assert false; return }
+    assert i0.version == 1i32 && i0.uid == 17i32 && i0.visible && st.get_str_i32(i0.user_sid)? == "alice"
+
+    // Node 1
+    let .Some(n1) = dit.next()? else { assert false; return }
+    assert n1.id == 106i64 && n1.nano_lat(pv)? == 52_119_923_500i64 && n1.nano_lon(pv)? == 11_625_644_600i64
+    let r1: DenseRawTagIter = n1.raw_tags()
+    let .Some((k1a, v1a)) = r1.next()? else { assert false; return }
+    assert st.get_str(k1a.to_u64())? == "highway" && st.get_str(v1a.to_u64())? == "traffic_signals"
+    let .Some((k1b, v1b)) = r1.next()? else { assert false; return }
+    assert st.get_str(k1b.to_u64())? == "note" && st.get_str(v1b.to_u64())? == ""
+    assert r1.next()? is .None
+    let .Some(i1) = n1.info else { assert false; return }
+    assert i1.version == 2i32 && i1.uid == 15i32 && !i1.visible && i1.deleted()
+    assert st.get_str_i32(i1.user_sid)? == "bob"
+
+    // Node 2
+    let .Some(n2) = dit.next()? else { assert false; return }
+    assert n2.id == 99i64 && n2.nano_lat(pv)? == 52_119_899_100i64 && n2.nano_lon(pv)? == 11_631_019_200i64
+    let r2: DenseRawTagIter = n2.raw_tags()
+    assert r2.next()? is .None
+    let .Some(i2) = n2.info else { assert false; return }
+    assert i2.version == 5i32 && i2.changeset == 9i64 && i2.uid == 17i32 && i2.visible
+    assert st.get_str_i32(i2.user_sid)? == "alice"
+
+    // Node 3
+    let .Some(n3) = dit.next()? else { assert false; return }
+    assert n3.id == 5000i64 && n3.nano_lat(pv)? == -23_561_414_000i64 && n3.nano_lon(pv)? == -46_655_881_000i64
+    let r3: DenseRawTagIter = n3.raw_tags()
+    let .Some((k3a, v3a)) = r3.next()? else { assert false; return }
+    assert st.get_str(k3a.to_u64())? == "name" && st.get_str(v3a.to_u64())? == "Central Plaza"
+    let .Some((k3b, v3b)) = r3.next()? else { assert false; return }
+    assert st.get_str(k3b.to_u64())? == "amenity" && st.get_str(v3b.to_u64())? == "fountain"
+    let .Some((k3c, v3c)) = r3.next()? else { assert false; return }
+    assert st.get_str(k3c.to_u64())? == "lit" && st.get_str(v3c.to_u64())? == "yes"
+    assert r3.next()? is .None
+    let .Some(i3) = n3.info else { assert false; return }
+    assert i3.uid == 99i32 && i3.milli_timestamp(pv.date_granularity)? == 1_049_522_900_000i64
+    assert st.get_str_i32(i3.user_sid)? == "carol"
+
+    assert dit.next()? is .None
+}
+
+test "dense_nodes_tagless_omitted_keys_vals_and_omitted_visible_defaults_true" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let dns: Vec<DenseNodeInput> = Vec.new()
+    dns.push(DenseNodeInput {
+        id: 1i64, raw_lat: 100i64, raw_lon: 200i64, tags: Vec.new(),
+        info: .Some(InfoInput.new(1i32, 10i64, 1i64, 5i32, "u1")),
+    })
+    dns.push(DenseNodeInput {
+        id: 2i64, raw_lat: 110i64, raw_lon: 220i64, tags: Vec.new(),
+        info: .Some(InfoInput.new(1i32, 11i64, 1i64, 5i32, "u1")),
+    })
+    b.add_dense_nodes(dns.view_of())?
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    let groups: PrimitiveGroupIter = pv.groups()
+    let .Some(g0) = groups.next()? else { assert false; return }
+    let dit: DenseNodeIter = g0.dense_nodes()?
+    assert !dit.has_keys_vals
+    assert !dit.has_visible
+
+    let .Some(n0) = dit.next()? else { assert false; return }
+    let t0: DenseRawTagIter = n0.raw_tags()
+    assert n0.id == 1i64 && t0.next()? is .None
+    let .Some(i0) = n0.info else { assert false; return }
+    assert i0.visible
+    let .Some(n1) = dit.next()? else { assert false; return }
+    let t1: DenseRawTagIter = n1.raw_tags()
+    assert n1.id == 2i64 && t1.next()? is .None
+    let .Some(i1) = n1.info else { assert false; return }
+    assert i1.visible
+    assert dit.next()? is .None
+}
+
+test "way_delta_refs_positive_negative_and_locations_on_ways" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let ways: Vec<WayInput> = Vec.new()
+    let tags: Vec<TagInput> = Vec.new()
+    tags.push(TagInput.new("building", "yes"))
+    tags.push(TagInput.new("name", "triangle"))
+
+    let refs: Vec<i64> = Vec.new()
+    refs.push(105i64)
+    refs.push(106i64)
+    refs.push(108i64)
+    refs.push(105i64) // negative delta (-3) closing ring!
+
+    let lats: Vec<i64> = Vec.new()
+    lats.push(521_224_031i64)
+    lats.push(521_199_235i64)
+    lats.push(521_198_991i64)
+    lats.push(521_224_031i64)
+
+    let lons: Vec<i64> = Vec.new()
+    lons.push(116_284_017i64)
+    lons.push(116_256_446i64)
+    lons.push(116_310_192i64)
+    lons.push(116_284_017i64)
+
+    ways.push(WayInput {
+        id: 107i64,
+        tags: move tags,
+        refs: move refs,
+        raw_lats: move lats,
+        raw_lons: move lons,
+        info: .Some(InfoInput.new(1i32, 1_049_522_831i64, 10i64, 17i32, "testuser")),
+    })
+    b.add_ways(ways.view_of())?
+
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    let ost: OwnedStringTable = OwnedStringTable.parse(pv.stringtable_raw, OsmLimits.default())?
+    let st: StringTableIndex = ost.as_index()
+
+    let groups: PrimitiveGroupIter = pv.groups()
+    let .Some(g0) = groups.next()? else { assert false; return }
+    let wit: GroupWayIter = g0.ways()
+    let .Some(w0) = wit.next()? else { assert false; return }
+    assert w0.id == 107i64
+
+    let rfit: WayRefIter = w0.refs()
+    assert rfit.next()? == .Some(105i64)
+    assert rfit.next()? == .Some(106i64)
+    assert rfit.next()? == .Some(108i64)
+    assert rfit.next()? == .Some(105i64)
+    assert rfit.next()? is .None
+
+    let locit: WayNodeLocationIter = w0.node_locations(pv)
+    let .Some(l0) = locit.next()? else { assert false; return }
+    assert l0.nano_lat == 52_122_403_100i64 && l0.nano_lon == 11_628_401_700i64
+    let .Some(l1) = locit.next()? else { assert false; return }
+    assert l1.decimicro_lat() == 521_199_235i32 && l1.decimicro_lon() == 116_256_446i32
+    let .Some(l2) = locit.next()? else { assert false; return }
+    assert l2.decimicro_lat() == 521_198_991i32 && l2.decimicro_lon() == 116_310_192i32
+    let .Some(l3) = locit.next()? else { assert false; return }
+    assert l3.nano_lat == l0.nano_lat && l3.nano_lon == l0.nano_lon
+    assert locit.next()? is .None
+
+    let tit: RawTagIter = w0.raw_tags()
+    let .Some((k0, v0)) = tit.next()? else { assert false; return }
+    assert st.get_str(k0.to_u64())? == "building" && st.get_str(v0.to_u64())? == "yes"
+    let .Some((k1, v1)) = tit.next()? else { assert false; return }
+    assert st.get_str(k1.to_u64())? == "name" && st.get_str(v1.to_u64())? == "triangle"
+    assert tit.next()? is .None
+}
+
+test "relation_all_member_types_roles_delta_memids_and_changeset" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+
+    let rels: Vec<RelationInput> = Vec.new()
+    let tags: Vec<TagInput> = Vec.new()
+    tags.push(TagInput.new("type", "multipolygon"))
+    tags.push(TagInput.new("natural", "water"))
+
+    let mems: Vec<RelationMemberInput> = Vec.new()
+    mems.push(RelationMemberInput.new("outer", 1000i64, .Way))
+    mems.push(RelationMemberInput.new("inner", 950i64, .Way)) // negative delta -50
+    mems.push(RelationMemberInput.new("label", 50000i64, .Node))
+    mems.push(RelationMemberInput.new("", 300i64, .Relation)) // empty role -> sid 0
+
+    rels.push(RelationInput {
+        id: 777i64,
+        tags: move tags,
+        members: move mems,
+        info: .None,
+    })
+    b.add_relations(rels.view_of())?
+    b.add_changesets([42001i64, 42002i64])
+
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    let ost: OwnedStringTable = OwnedStringTable.parse(pv.stringtable_raw, OsmLimits.default())?
+    let st: StringTableIndex = ost.as_index()
+
+    let eit: PrimitiveBlockElementIter = pv.elements(OsmLimits.default())
+    let .Some(.Relation(rel)) = eit.next()? else { assert false; return }
+    assert rel.id == 777i64
+    let mit: RelationMemberIter = rel.members()
+    let .Some(m0) = mit.next()? else { assert false; return }
+    assert m0.member_id == 1000i64 && m0.member_type == .Way && st.get_str_i32(m0.role_sid)? == "outer"
+    let .Some(m1) = mit.next()? else { assert false; return }
+    assert m1.member_id == 950i64 && m1.member_type == .Way && st.get_str_i32(m1.role_sid)? == "inner"
+    let .Some(m2) = mit.next()? else { assert false; return }
+    assert m2.member_id == 50000i64 && m2.member_type == .Node && st.get_str_i32(m2.role_sid)? == "label"
+    let .Some(m3) = mit.next()? else { assert false; return }
+    assert m3.member_id == 300i64 && m3.member_type == .Relation && m3.role_sid == 0i32 && st.get_str_i32(m3.role_sid)? == ""
+    assert mit.next()? is .None
+
+    let .Some(.ChangeSet(cs0)) = eit.next()? else { assert false; return }
+    assert cs0.id == 42001i64
+    let .Some(.ChangeSet(cs1)) = eit.next()? else { assert false; return }
+    assert cs1.id == 42002i64
+    assert eit.next()? is .None
+}
+
+test "error_cases_stringtable_oob_bad_utf8_bad_enum_and_block_limits" {
+    // StringTable with invalid UTF-8 at index 1
+    let st_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut st_raw, 1u32, [])
+    proto_write_bytes(mut st_raw, 1u32, [0xFFu8, 0xFEu8])
+
+    let offs: [u32; 8] = [0u32; 8]
+    let lens: [u32; 8] = [0u32; 8]
+    // Raw indexing succeeds, UTF-8 indexing rejects
+    let cnt: u64 = index_string_table_into(st_raw.view_of(), mut offs, mut lens, OsmLimits.default())?
+    assert cnt == 2u64
+    let st: StringTableIndex = StringTableIndex.from_slices(st_raw.view_of(), offs, lens, cnt)
+    let got_bad_utf8: bool = try {
+        let _ = st.get_utf8_bytes(1u64)?
+        false
+    } catch {
+        OsmError.InvalidUtf8 => true,
+        _ => ?,
+    }
+    assert got_bad_utf8
+
+    let got_oob: bool = try {
+        let _ = st.get_bytes(5u64)?
+        false
+    } catch {
+        OsmError.StringTableIndexOutOfBounds { index: 5u64, len: 2u64 } => true,
+        _ => ?,
+    }
+    assert got_oob
+
+    let got_neg: bool = try {
+        let _ = st.get_bytes_i32(-1i32)?
+        false
+    } catch {
+        OsmError.StringTableIndexOutOfBounds { .. } => true,
+        _ => ?,
+    }
+    assert got_neg
+
+    // Invalid MemberType enum (value = 9)
+    let bad_rel: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int64(mut bad_rel, 1u32, 1i64)
+    proto_write_bytes(mut bad_rel, 8u32, [0u8]) // roles_sid = [0]
+    proto_write_bytes(mut bad_rel, 9u32, [2u8]) // memids = [1]
+    proto_write_bytes(mut bad_rel, 10u32, [9u8]) // types = [9] invalid!
+    let rv: RelationView = parse_relation_view(bad_rel.view_of())?
+    let mit: RelationMemberIter = rv.members()
+    let got_enum: bool = try {
+        let _ = mit.next()?
+        false
+    } catch {
+        OsmError.InvalidEnumValue { value: 9i32 } => true,
+        _ => ?,
+    }
+    assert got_enum
+
+    // Mismatched DenseNodes arrays (2 ids vs 1 lat)
+    let bad_dn: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut bad_dn, 1u32, [2u8, 2u8])
+    proto_write_bytes(mut bad_dn, 8u32, [2u8])
+    proto_write_bytes(mut bad_dn, 9u32, [2u8, 2u8])
+    let dit: DenseNodeIter = parse_dense_nodes_iter(bad_dn.view_of())?
+    let _ = dit.next()?
+    let got_dn_err: bool = try {
+        let _ = dit.next()?
+        false
+    } catch {
+        OsmError.InvalidDenseNodes => true,
+        _ => ?,
+    }
+    assert got_dn_err
+
+    // max_elements_per_block limit enforcement
+    let pb: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    pb.add_changesets([1i64, 2i64, 3i64, 4i64])
+    let pb_raw: Vec<u8> = pb.encode()?
+    let lim: OsmLimits = OsmLimits {
+        max_blob_header_bytes: MAX_BLOB_HEADER_SIZE,
+        max_blob_compressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_blob_uncompressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_string_table_entries: 64u64,
+        max_elements_per_block: 2u64,
+    }
+    let pview: PrimitiveBlockView = PrimitiveBlockView.parse(pb_raw.view_of(), lim)?
+    let eit: PrimitiveBlockElementIter = pview.elements(lim)
+    let _ = eit.next()?
+    let _ = eit.next()?
+    let got_max_el: bool = try {
+        let _ = eit.next()?
+        false
+    } catch {
+        OsmError.LimitExceeded { limit: 2u64, actual: 3u64 } => true,
+        _ => ?,
+    }
+    assert got_max_el
+}
+
+test "nodejs_zlib_compressed_full_osm_pbf_interop" {
+    // Complete .osm.pbf (OSMHeader + OSMData with DenseNodes, Way, Relation) compressed by Node.js zlib.deflateSync
+    let pbf: [u8; 239] = [
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x0au8, 0x09u8, 0x4fu8, 0x53u8, 0x4du8, 0x48u8,
+        0x65u8, 0x61u8, 0x64u8, 0x65u8, 0x72u8, 0x18u8, 0x57u8, 0x10u8, 0x4au8, 0x1au8,
+        0x53u8, 0x78u8, 0x9cu8, 0xe3u8, 0x92u8, 0xe0u8, 0xf8u8, 0xbfu8, 0xfcu8, 0xdau8,
+        0x4eu8, 0x76u8, 0x81u8, 0x86u8, 0x15u8, 0xd7u8, 0x76u8, 0xb2u8, 0x4bu8, 0x34u8,
+        0x5cu8, 0x58u8, 0xf3u8, 0x99u8, 0x4fu8, 0xe1u8, 0xffu8, 0xf9u8, 0x35u8, 0x9fu8,
+        0xf9u8, 0x94u8, 0xf8u8, 0xfcu8, 0x8bu8, 0x73u8, 0x83u8, 0x93u8, 0x33u8, 0x52u8,
+        0x73u8, 0x13u8, 0x75u8, 0xc3u8, 0x0cu8, 0xf4u8, 0xccu8, 0x94u8, 0xb8u8, 0x5cu8,
+        0x52u8, 0xf3u8, 0x8au8, 0x53u8, 0xfdu8, 0xf2u8, 0x53u8, 0x52u8, 0x8bu8, 0x9bu8,
+        0x18u8, 0x05u8, 0xf3u8, 0xf2u8, 0x53u8, 0x52u8, 0x75u8, 0xabu8, 0x72u8, 0x32u8,
+        0x93u8, 0x74u8, 0x33u8, 0xf3u8, 0x4au8, 0x52u8, 0x8bu8, 0xf2u8, 0x0bu8, 0x00u8,
+        0x7au8, 0xf4u8, 0x1du8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x0bu8, 0x0au8, 0x07u8,
+        0x4fu8, 0x53u8, 0x4du8, 0x44u8, 0x61u8, 0x74u8, 0x61u8, 0x18u8, 0x78u8, 0x10u8,
+        0x6cu8, 0x1au8, 0x74u8, 0x78u8, 0x9cu8, 0xe3u8, 0xd2u8, 0xe3u8, 0x62u8, 0xe0u8,
+        0x62u8, 0xcfu8, 0xc8u8, 0x4cu8, 0xcfu8, 0x28u8, 0x4fu8, 0xacu8, 0xe4u8, 0x62u8,
+        0x2fu8, 0x28u8, 0xcau8, 0xccu8, 0x4du8, 0x2cu8, 0xaau8, 0xe4u8, 0x62u8, 0xc9u8,
+        0x4bu8, 0xccu8, 0x4du8, 0xe5u8, 0xe2u8, 0xf6u8, 0xccu8, 0x2bu8, 0x49u8, 0x2du8,
+        0xcau8, 0x2fu8, 0x50u8, 0x08u8, 0x4fu8, 0xacu8, 0xe4u8, 0x62u8, 0xcdu8, 0x2fu8,
+        0x2du8, 0x49u8, 0x2du8, 0x12u8, 0x12u8, 0x13u8, 0x12u8, 0xe1u8, 0x62u8, 0x12u8,
+        0xe1u8, 0x72u8, 0x62u8, 0xbeu8, 0xc0u8, 0x6fu8, 0xe4u8, 0xc5u8, 0xbcu8, 0x40u8,
+        0x5eu8, 0x36u8, 0x88u8, 0x85u8, 0x91u8, 0x89u8, 0x81u8, 0x41u8, 0x48u8, 0x50u8,
+        0x8au8, 0x9fu8, 0xe3u8, 0x0bu8, 0xb3u8, 0x10u8, 0x13u8, 0x23u8, 0xb3u8, 0x14u8,
+        0x13u8, 0x13u8, 0x8bu8, 0x13u8, 0x93u8, 0x08u8, 0x97u8, 0x10u8, 0xbfu8, 0x12u8,
+        0x2fu8, 0x47u8, 0x0bu8, 0xbbu8, 0x13u8, 0x23u8, 0xabu8, 0x17u8, 0xd3u8, 0x0bu8,
+        0xf6u8, 0x20u8, 0x46u8, 0x46u8, 0x00u8, 0x9au8, 0xf1u8, 0x16u8, 0x7fu8,
+    ]
+
+    let reader: OsmReader = OsmReader.from_bytes(pbf, OsmLimits.default())
+    assert reader.next_block()? == .Some(.OsmHeader)
+    let hv: HeaderBlockView = reader.header_view()?
+    let .Some(bb) = hv.bbox else { assert false; return }
+    assert bb.left == -1_000_000_000i64 && bb.right == 1_000_000_000i64
+    assert bb.top == 2_000_000_000i64 && bb.bottom == -2_000_000_000i64
+    assert hv.has_required_feature("OsmSchema-V0.6")?
+    assert hv.has_required_feature("DenseNodes")?
+    assert bytes_eq_str(hv.writing_program_bytes, "node-zlib-interop")
+
+    assert reader.next_block()? == .Some(.OsmData)
+    let bv: PrimitiveBlockView = reader.primitive_block_view()?
+    let ost: OwnedStringTable = OwnedStringTable.parse(bv.stringtable_raw, OsmLimits.default())?
+    let st: StringTableIndex = ost.as_index()
+    let eit: PrimitiveBlockElementIter = bv.elements(OsmLimits.default())
+
+    // DenseNode 0: id=10, lat=1000*100, lon=2000*100, tag highway=primary
+    let .Some(.DenseNode(n0)) = eit.next()? else { assert false; return }
+    assert n0.id == 10i64 && n0.nano_lat(bv)? == 100_000i64 && n0.nano_lon(bv)? == 200_000i64
+    let t0: DenseRawTagIter = n0.raw_tags()
+    let .Some((k0, v0)) = t0.next()? else { assert false; return }
+    assert st.get_str(k0.to_u64())? == "highway" && st.get_str(v0.to_u64())? == "primary"
+    assert t0.next()? is .None
+
+    // DenseNode 1: id=15, lat=1025*100, lon=1985*100, 0 tags
+    let .Some(.DenseNode(n1)) = eit.next()? else { assert false; return }
+    assert n1.id == 15i64 && n1.nano_lat(bv)? == 102_500i64 && n1.nano_lon(bv)? == 198_500i64
+    let t1: DenseRawTagIter = n1.raw_tags()
+    assert t1.next()? is .None
+
+    // Way 500: refs [10, 15], tags highway=primary, name=Interop Way
+    let .Some(.Way(wy)) = eit.next()? else { assert false; return }
+    assert wy.id == 500i64
+    let rfit: WayRefIter = wy.refs()
+    assert rfit.next()? == .Some(10i64) && rfit.next()? == .Some(15i64) && rfit.next()? is .None
+    let wt: RawTagIter = wy.raw_tags()
+    let .Some((wk0, wv0)) = wt.next()? else { assert false; return }
+    assert st.get_str(wk0.to_u64())? == "highway" && st.get_str(wv0.to_u64())? == "primary"
+    let .Some((wk1, wv1)) = wt.next()? else { assert false; return }
+    assert st.get_str(wk1.to_u64())? == "name" && st.get_str(wv1.to_u64())? == "Interop Way"
+
+    // Relation 900: member (Way 500, role="outer")
+    let .Some(.Relation(rl)) = eit.next()? else { assert false; return }
+    assert rl.id == 900i64
+    let mit: RelationMemberIter = rl.members()
+    let .Some(m0) = mit.next()? else { assert false; return }
+    assert m0.member_id == 500i64 && m0.member_type == .Way && st.get_str_i32(m0.role_sid)? == "outer"
+    assert mit.next()? is .None
+    assert eit.next()? is .None
+    assert reader.next_block()? is .None
+}
+
+test "stringtable_iter_limits_and_buffer_too_small" {
+    let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let _ = b.intern("alpha")?
+    let _ = b.intern("beta")?
+    let _ = b.intern("gamma")?
+    let _ = b.intern("alpha")? // deduplicated!
+    assert b.strings.len() == 4u64 // "", "alpha", "beta", "gamma"
+
+    let raw: Vec<u8> = b.encode()?
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(raw.view_of(), OsmLimits.default())?
+    let stv: StringTableView = pv.string_table()
+    let it: StringTableIter = stv.iter()
+    let .Some(s0) = it.next()? else { assert false; return }
+    assert s0.len() == 0u64
+    let .Some(s1) = it.next()? else { assert false; return }
+    assert bytes_eq_str(s1, "alpha")
+    let .Some(s2) = it.next()? else { assert false; return }
+    assert bytes_eq_str(s2, "beta")
+    let .Some(s3) = it.next()? else { assert false; return }
+    assert bytes_eq_str(s3, "gamma")
+    assert it.next()? is .None
+
+    // Undersized scratch -> BufferTooSmall
+    let offs2: [u32; 2] = [0u32; 2]
+    let lens2: [u32; 2] = [0u32; 2]
+    let got_small: bool = try {
+        let _ = index_string_table_into(pv.stringtable_raw, mut offs2, mut lens2, OsmLimits.default())?
+        false
+    } catch {
+        OsmError.BufferTooSmall { needed: 3u64, provided: 2u64 } => true,
+        _ => ?,
+    }
+    assert got_small
+
+    // max_string_table_entries exceeded -> LimitExceeded
+    let lim: OsmLimits = OsmLimits {
+        max_blob_header_bytes: MAX_BLOB_HEADER_SIZE,
+        max_blob_compressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_blob_uncompressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_string_table_entries: 2u64,
+        max_elements_per_block: 1024u64,
+    }
+    let offs8: [u32; 8] = [0u32; 8]
+    let lens8: [u32; 8] = [0u32; 8]
+    let got_lim: bool = try {
+        let _ = index_string_table_into(pv.stringtable_raw, mut offs8, mut lens8, lim)?
+        false
+    } catch {
+        OsmError.LimitExceeded { limit: 2u64, actual: 3u64 } => true,
+        _ => ?,
+    }
+    assert got_lim
+}
+
+test "header_block_empty_and_invalid_utf8_rejected" {
+    let empty_hv: HeaderBlockView = HeaderBlockView.parse([])?
+    assert empty_hv.bbox is .None
+    assert empty_hv.required_features_count == 0u64
+    assert empty_hv.optional_features_count == 0u64
+    assert !empty_hv.has_writing_program
+    assert !empty_hv.has_source
+    assert empty_hv.osmosis_replication_timestamp is .None
+
+    let bad_hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut bad_hb, 16u32, [0xC0u8, 0xAFu8]) // invalid UTF-8 in writingprogram
+    let got_utf8: bool = try {
+        let _ = HeaderBlockView.parse(bad_hb.view_of())?
+        false
+    } catch {
+        OsmError.InvalidUtf8 => true,
+        _ => ?,
+    }
+    assert got_utf8
+}
+
+test "info_view_default_visible_and_missing_timestamp" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int32(mut raw, 1u32, 7i32)
+    let iv: InfoView = parse_info_view(raw.view_of())?
+    assert iv.version == .Some(7i32)
+    assert iv.visible && !iv.deleted()
+    assert iv.milli_timestamp(1000i32)? is .None
+    assert iv.changeset is .None && iv.uid is .None && iv.user_sid is .None
+}
+
+test "node_way_relation_missing_required_fields_and_mismatches" {
+    // Node missing lat/lon -> MissingRequiredField
+    let bad_node: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_sint64(mut bad_node, 1u32, 10i64)
+    let e_node: bool = try {
+        let _ = parse_node_view(bad_node.view_of())?
+        false
+    } catch {
+        OsmError.MissingRequiredField { field_id: 8u32 } => true,
+        _ => ?,
+    }
+    assert e_node
+
+    // Way missing id -> MissingRequiredField
+    let e_way: bool = try {
+        let _ = parse_way_view([])?
+        false
+    } catch {
+        OsmError.MissingRequiredField { field_id: 1u32 } => true,
+        _ => ?,
+    }
+    assert e_way
+
+    // Way with mismatched lat/lon lengths -> InvalidWay
+    let bad_loc_way: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int64(mut bad_loc_way, 1u32, 55i64)
+    proto_write_bytes(mut bad_loc_way, 9u32, [2u8, 2u8])
+    proto_write_bytes(mut bad_loc_way, 10u32, [2u8])
+    let wv: WayView = parse_way_view(bad_loc_way.view_of())?
+    let pb: PrimitiveBlockView = PrimitiveBlockView {
+        raw: [], stringtable_raw: [], granularity: 100i32,
+        lat_offset: 0i64, lon_offset: 0i64, date_granularity: 1000i32, group_count: 0u64,
+    }
+    let lit: WayNodeLocationIter = wv.node_locations(pb)
+    let _ = lit.next()?
+    let e_loc: bool = try {
+        let _ = lit.next()?
+        false
+    } catch {
+        OsmError.InvalidWay => true,
+        _ => ?,
+    }
+    assert e_loc
+
+    // Relation with mismatched roles/memids/types -> InvalidRelation
+    let bad_rel: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int64(mut bad_rel, 1u32, 99i64)
+    proto_write_bytes(mut bad_rel, 8u32, [0u8, 0u8])
+    proto_write_bytes(mut bad_rel, 9u32, [2u8])
+    proto_write_bytes(mut bad_rel, 10u32, [0u8, 1u8])
+    let rv: RelationView = parse_relation_view(bad_rel.view_of())?
+    let mit: RelationMemberIter = rv.members()
+    let _ = mit.next()?
+    let e_rel: bool = try {
+        let _ = mit.next()?
+        false
+    } catch {
+        OsmError.InvalidRelation => true,
+        _ => ?,
+    }
+    assert e_rel
+}

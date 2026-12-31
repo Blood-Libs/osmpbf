@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary codec for the OpenStreetMap PBF (`*.osm.pbf`)
+/// file format (`fileformat.proto` & `osmformat.proto`): complete Protobuf wire
+/// reader/writer, `BlobIter` framing (`<= 64 KiB` header, `<= 32 MiB` blob),
+/// pure-Blood RFC 1950 ZLIB + RFC 1951 DEFLATE inflate/deflate + Adler-32 with
+/// anti-zip-bomb `OsmLimits`, `HeaderBlock` / `HeaderBBox`, zero-copy `StringTable`
+/// indexing, streaming zero-alloc iterators for all 5 `PrimitiveGroup` element types
+/// (`Node`, `DenseNodes` + `DenseInfo`, `Way` + `LocationsOnWays`, `Relation`,
+/// `ChangeSet`), and canonical `.osm.pbf` `OsmPbfWriter` (`Raw` and `Zlib`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "osmpbf"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

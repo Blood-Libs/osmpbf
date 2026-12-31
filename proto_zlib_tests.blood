@@ -1,0 +1,584 @@
+/// Tests for Protobuf wire codecs (`proto.blood`), pure-Blood RFC 1950 ZLIB +
+/// RFC 1951 DEFLATE (stored, fixed Huffman, Node.js dynamic Huffman) + Adler-32
+/// (`zlib.blood`), and `fileformat.proto` `BlobHeader`/`Blob` framing (`blob.blood`).
+namespace osmpbf
+
+// ---------------------------------------------------------------------------
+// 1. Protobuf Wire & Zigzag Tests
+// ---------------------------------------------------------------------------
+
+test "proto_varint_and_zigzag_edge_cases" {
+    let vals64: [i64; 10] = [
+        0i64, -1i64, 1i64, -2i64, 2i64, -1000i64, 1000i64,
+        std.i64.MAX, std.i64.MIN, -9_223_372_036_854_775_807i64,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let v: i64 = vals64[i]
+        assert zigzag_decode_u64(zigzag_encode_i64(v)) == v
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_sint64(mut b, 1u32, v)
+        proto_write_int64(mut b, 2u32, v)
+        let r: ProtoReader = ProtoReader.new(b.view_of())
+        let .Some((f1, w1)) = r.read_tag()? else { assert false; return }
+        assert f1 == 1u32 && w1 == WIRE_VARINT
+        assert r.read_sint64()? == v
+        let .Some((f2, w2)) = r.read_tag()? else { assert false; return }
+        assert f2 == 2u32 && w2 == WIRE_VARINT
+        assert r.read_varint_i64()? == v
+        assert r.is_eof()
+        i += 1u64
+    }
+
+    let vals32: [i32; 7] = [0i32, -1i32, 1i32, -42i32, 42i32, std.i32.MIN, std.i32.MAX]
+    let j: u64 = 0u64
+    while j < 7u64 {
+        let v32: i32 = vals32[j]
+        assert zigzag_decode_u32(zigzag_encode_i32(v32)) == v32
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_sint32(mut b, 3u32, v32)
+        proto_write_int32(mut b, 4u32, v32)
+        let r: ProtoReader = ProtoReader.new(b.view_of())
+        let .Some((fa, _)) = r.read_tag()? else { assert false; return }
+        assert fa == 3u32
+        assert r.read_sint32()? == v32
+        let .Some((fb, _)) = r.read_tag()? else { assert false; return }
+        assert fb == 4u32
+        assert r.read_varint_i32()? == v32
+        assert r.is_eof()
+        j += 1u64
+    }
+}
+
+test "proto_rejects_overlong_varint_and_bad_wire_types" {
+    // 10th byte with upper bits set (> 0x01) must fail InvalidProtobuf
+    let bad_varint: [u8; 10] = [
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8,
+    ]
+    let r1: ProtoReader = ProtoReader.new(bad_varint)
+    let got_bad: bool = try {
+        let _ = r1.read_varint_u64()?
+        false
+    } catch {
+        OsmError.InvalidProtobuf => true,
+        _ => ?,
+    }
+    assert got_bad
+
+    // Truncated varint (MSB set at EOF)
+    let trunc: [u8; 2] = [0x80u8, 0x81u8]
+    let r2: ProtoReader = ProtoReader.new(trunc)
+    let got_trunc: bool = try {
+        let _ = r2.read_varint_u64()?
+        false
+    } catch {
+        OsmError.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert got_trunc
+
+    // Wire type 3 (deprecated start-group) and field 0 must be rejected
+    let bad_wire: [u8; 1] = [(1u8 << 3u8) | 3u8]
+    let r3: ProtoReader = ProtoReader.new(bad_wire)
+    let got_wire: bool = try {
+        let _ = r3.read_tag()?
+        false
+    } catch {
+        OsmError.InvalidProtobuf => true,
+        _ => ?,
+    }
+    assert got_wire
+
+    let bad_field0: [u8; 1] = [0u8]
+    let r4: ProtoReader = ProtoReader.new(bad_field0)
+    let got_f0: bool = try {
+        let _ = r4.read_tag()?
+        false
+    } catch {
+        OsmError.InvalidProtobuf => true,
+        _ => ?,
+    }
+    assert got_f0
+}
+
+// ---------------------------------------------------------------------------
+// 2. Adler-32 & Pure-Blood ZLIB / DEFLATE Tests
+// ---------------------------------------------------------------------------
+
+test "adler32_rfc1950_vectors_and_incremental_nmax" {
+    assert adler32([]) == 0x0000_0001u32
+    let wiki: Vec<u8> = std.bytes.of_str("Wikipedia")
+    assert adler32(wiki.view_of()) == 0x11E6_0398u32
+
+    // Incremental update across > 5552 bytes (NMAX deferred modulo boundary)
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12_000u64)
+    let i: u64 = 0u64
+    while i < 12_000u64 {
+        big.push_byte(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let full_sum: u32 = adler32(big.view_of())
+    let inc: Adler32 = Adler32.new()
+    inc.update(big.view_range(0u64, 3000u64))
+    inc.update(big.view_range(3000u64, 9000u64))
+    inc.update(big.view_range(9000u64, 12_000u64))
+    assert inc.finish() == full_sum
+}
+
+test "zlib_stored_block_btype0_and_bad_nlen" {
+    // Hand-constructed valid RFC 1950 ZLIB stream containing a BTYPE=00 stored block for "OSM!"
+    let payload: [u8; 4] = [0x4Fu8, 0x53u8, 0x4Du8, 0x21u8]
+    let sum: u32 = adler32(payload)
+    let z: std.bytes.Bytes = std.bytes.Bytes.new()
+    z.push_byte(0x78u8)
+    z.push_byte(0x01u8) // CMF=0x78, FLG=0x01 -> (0x7801 % 31 == 0)
+    z.push_byte(0x01u8) // BFINAL=1, BTYPE=00
+    z.push_u16_le(4u16)
+    z.push_u16_le(0xFFFBu16) // ~4
+    z.push_bytes(payload)
+    z.push_u32_be(sum)
+
+    let out: Vec<u8> = zlib_decompress(z.view_of(), 64u64)?
+    assert std.bytes.eq(out.view_of(), payload)
+
+    // Corrupt NLEN must fail InvalidDeflateStream
+    z.set(5u64, 0x00u8)
+    let bad_nlen: bool = try {
+        let _ = zlib_decompress(z.view_of(), 64u64)?
+        false
+    } catch {
+        OsmError.InvalidDeflateStream => true,
+        _ => ?,
+    }
+    assert bad_nlen
+}
+
+test "zlib_fixed_huffman_roundtrip_and_zero_alloc_slice" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 20u64 {
+        raw.push_str("highway=primary;name=Rua Augusta;lanes=3;surface=asphalt;")
+        k += 1u64
+    }
+    let comp: Vec<u8> = zlib_compress(raw.view_of())
+    assert comp.len() < raw.len()
+
+    let dec: Vec<u8> = zlib_decompress(comp.view_of(), 4096u64)?
+    assert std.bytes.eq(dec.view_of(), raw.view_of())
+
+    let scratch: [u8; 2048] = [0u8; 2048]
+    let n: u64 = zlib_decompress_into_slice(comp.view_of(), mut scratch, 2048u64)?
+    assert n == raw.len()
+    assert std.bytes.eq(scratch[0u64..n], raw.view_of())
+}
+
+test "zlib_nodejs_dynamic_huffman_btype2_and_adler32_verification" {
+    // Generated with Node.js zlib.deflateSync(..., { level: 9 }) -> BFINAL=1, BTYPE=10 (Dynamic Huffman)
+    let comp: [u8; 187] = [
+        0x78u8, 0xdau8, 0xedu8, 0xcdu8, 0xedu8, 0x4eu8, 0x82u8, 0x60u8, 0x14u8, 0x00u8,
+        0xe0u8, 0x5bu8, 0x39u8, 0x2eu8, 0x73u8, 0xe9u8, 0xd8u8, 0xd2u8, 0xfcu8, 0xb6u8,
+        0xc8u8, 0xc0u8, 0x42u8, 0xfcu8, 0x20u8, 0x50u8, 0xacu8, 0xacu8, 0x56u8, 0xebu8,
+        0x04u8, 0x07u8, 0x38u8, 0x1bu8, 0xbcu8, 0x39u8, 0x78u8, 0xc1u8, 0xb1u8, 0xcau8,
+        0x6bu8, 0xefu8, 0x1eu8, 0xfau8, 0xedu8, 0x73u8, 0x03u8, 0x8fu8, 0xbdu8, 0x23u8,
+        0xe1u8, 0xcau8, 0x94u8, 0x48u8, 0x5au8, 0xb8u8, 0x03u8, 0x47u8, 0x37u8, 0xc0u8,
+        0x2fu8, 0x05u8, 0x26u8, 0xecu8, 0x81u8, 0x99u8, 0x07u8, 0x41u8, 0x82u8, 0x02u8,
+        0x0au8, 0xf2u8, 0xe4u8, 0x57u8, 0x3au8, 0x82u8, 0x88u8, 0xc3u8, 0x68u8, 0x8fu8,
+        0xa5u8, 0x9au8, 0x52u8, 0xc6u8, 0x3eu8, 0x09u8, 0xc9u8, 0x18u8, 0x2bu8, 0x20u8,
+        0x30u8, 0x21u8, 0x55u8, 0x2bu8, 0x48u8, 0xb0u8, 0x8fu8, 0xe0u8, 0x60u8, 0x1eu8,
+        0x73u8, 0x26u8, 0x51u8, 0x01u8, 0x4cu8, 0x48u8, 0xb0u8, 0x2cu8, 0x55u8, 0x0fu8,
+        0x03u8, 0x52u8, 0xe0u8, 0x33u8, 0xe7u8, 0xd8u8, 0x67u8, 0x11u8, 0xaau8, 0x25u8,
+        0x65u8, 0x97u8, 0x60u8, 0x1fu8, 0xc7u8, 0xe3u8, 0xf8u8, 0xafu8, 0xb1u8, 0xd9u8,
+        0xbau8, 0x68u8, 0x77u8, 0xbau8, 0xbdu8, 0xfeu8, 0x60u8, 0x08u8, 0x9au8, 0x3eu8,
+        0xb9u8, 0xbdu8, 0x33u8, 0xa6u8, 0xe6u8, 0x6cu8, 0xbeu8, 0x58u8, 0x5au8, 0xf7u8,
+        0xb6u8, 0xb3u8, 0x5au8, 0xbbu8, 0x9bu8, 0x87u8, 0xc7u8, 0xa7u8, 0xedu8, 0xf3u8,
+        0x0bu8, 0x54u8, 0x6eu8, 0x4eu8, 0xaau8, 0xa7u8, 0xefu8, 0xb5u8, 0xc6u8, 0x59u8,
+        0xfdu8, 0xf5u8, 0xedu8, 0xfbu8, 0xf7u8, 0xeau8, 0x7au8, 0x7cu8, 0xfeu8, 0x73u8,
+        0xf8u8, 0xf8u8, 0x03u8, 0x5du8, 0x71u8, 0x0au8, 0x14u8,
+    ]
+    let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: u64 = 0u64
+    while r < 6u64 {
+        expected.push_str("OpenStreetMap PBF dynamic Huffman vector: highway=residential, name=Avenida Paulista, amenity=cafe, building=yes; ")
+        r += 1u64
+    }
+    expected.push_str("0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ !@#$%^&*()[]{}<>?/|~`")
+
+    // Verify dynamic Vec path
+    let out: Vec<u8> = zlib_decompress(comp, 1024u64)?
+    assert out.len() == 743u64
+    assert std.bytes.eq(out.view_of(), expected.view_of())
+
+    // Verify zero-alloc scratch slice path
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let n: u64 = zlib_decompress_into_slice(comp, mut scratch, 1024u64)?
+    assert n == 743u64
+    assert std.bytes.eq(scratch[0u64..n], expected.view_of())
+
+    // Corrupt final Adler-32 byte -> Adler32Mismatch
+    let corrupted: [u8; 187] = comp
+    corrupted[186u64] = corrupted[186u64] ^ 0xFFu8
+    let got_mismatch: bool = try {
+        let _ = zlib_decompress_into_slice(corrupted, mut scratch, 1024u64)?
+        false
+    } catch {
+        OsmError.Adler32Mismatch { .. } => true,
+        _ => ?,
+    }
+    assert got_mismatch
+
+    // Anti-zip-bomb max_out enforcement
+    let got_limit: bool = try {
+        let _ = zlib_decompress_into_slice(comp, mut scratch, 200u64)?
+        false
+    } catch {
+        OsmError.LimitExceeded { limit: 200u64, .. } => true,
+        _ => ?,
+    }
+    assert got_limit
+
+    // Undersized scratch -> BufferTooSmall
+    let tiny: [u8; 100] = [0u8; 100]
+    let got_small: bool = try {
+        let _ = zlib_decompress_into_slice(comp, mut tiny, 1024u64)?
+        false
+    } catch {
+        OsmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert got_small
+}
+
+test "zlib_rejects_bad_headers_and_fdict" {
+    // Bad CM (not 8)
+    let bad_cm: [u8; 6] = [0x77u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x01u8]
+    // Bad FCHECK
+    let bad_fcheck: [u8; 6] = [0x78u8, 0x9Du8, 0x03u8, 0x00u8, 0x00u8, 0x01u8]
+    // FDICT = 1 (bit 5 set; 0x78BB % 31 == 0)
+    let bad_fdict: [u8; 10] = [0x78u8, 0xBBu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x01u8]
+
+    let c1: bool = try {
+        let _ = zlib_decompress(bad_cm, 64u64)?
+        false
+    } catch {
+        OsmError.InvalidZlibHeader => true,
+        _ => ?,
+    }
+    let c2: bool = try {
+        let _ = zlib_decompress(bad_fcheck, 64u64)?
+        false
+    } catch {
+        OsmError.InvalidZlibHeader => true,
+        _ => ?,
+    }
+    let c3: bool = try {
+        let _ = zlib_decompress(bad_fdict, 64u64)?
+        false
+    } catch {
+        OsmError.InvalidZlibHeader => true,
+        _ => ?,
+    }
+    assert c1 && c2 && c3
+}
+
+// ---------------------------------------------------------------------------
+// 3. BlobHeader / Blob Framing & Limits Tests
+// ---------------------------------------------------------------------------
+
+test "blob_framing_raw_zlib_unknown_indexdata_and_random_seek" {
+    let file: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Blob 0: OSMHeader (Raw)
+    let p0: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    write_framed_blob("OSMHeader", p0, .Raw, mut file)?
+    let off1: u64 = file.len()
+
+    // Blob 1: Custom unknown type with indexdata (Zlib)
+    let p1: Vec<u8> = std.bytes.of_str("custom_index_payload_custom_index_payload")
+    let z1: Vec<u8> = zlib_compress(p1.view_of())
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int32(mut b1, 2u32, p1.len().to_i32())
+    proto_write_bytes(mut b1, 3u32, z1.view_of())
+    let h1: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut h1, 1u32, "CustomMeta")
+    proto_write_bytes(mut h1, 2u32, [0xAAu8, 0xBBu8])
+    proto_write_int32(mut h1, 3u32, b1.len().to_i32())
+    file.push_u32_be(h1.len().to_u32())
+    file.push_bytes(h1.view_of())
+    file.push_bytes(b1.view_of())
+    let off2: u64 = file.len()
+
+    // Blob 2: OSMData (Zlib)
+    let p2: Vec<u8> = std.bytes.of_str("data_payload_12345_data_payload_12345")
+    write_framed_blob("OSMData", p2.view_of(), .Zlib, mut file)?
+
+    // Fast header-only scan
+    let hit: BlobIter = BlobIter.new(file.view_of())
+    let .Some((hdr0, o0)) = hit.next_header_skip_blob()? else { assert false; return }
+    assert o0 == 0u64 && hdr0.kind == .OsmHeader && !hdr0.has_index_data
+    let .Some((hdr1, o1)) = hit.next_header_skip_blob()? else { assert false; return }
+    assert o1 == off1 && hdr1.kind == .Unknown && bytes_eq_str(hdr1.type_bytes, "CustomMeta")
+    assert hdr1.has_index_data && hdr1.index_data.len() == 2u64 && hdr1.index_data[0u64] == 0xAAu8
+    let .Some((hdr2, o2)) = hit.next_header_skip_blob()? else { assert false; return }
+    assert o2 == off2 && hdr2.kind == .OsmData
+    assert hit.next_header_skip_blob()? is .None
+
+    // Random seek directly to Blob 2 and decode into scratch
+    let b2_seek: BlobView = read_blob_at(file.view_of(), off2, OsmLimits.default())?
+    assert b2_seek.offset == off2 && b2_seek.compression == .Zlib
+    let scratch: [u8; 128] = [0u8; 128]
+    let n2: u64 = decode_blob_into(b2_seek, mut scratch, OsmLimits.default())?
+    assert n2 == p2.len() && std.bytes.eq(scratch[0u64..n2], p2.view_of())
+
+    // Direct zero-copy slice for Blob 0
+    let b0_seek: BlobView = read_blob_at(file.view_of(), 0u64, OsmLimits.default())?
+    let raw0: [u8] = blob_raw_slice(b0_seek, OsmLimits.default())?
+    assert std.bytes.eq(raw0, p0)
+}
+
+test "blob_strict_limits_header_64k_datasize_32m_and_unsupported_codecs" {
+    // Header length = 65537 (> 64 KiB strict spec limit) -> HeaderTooBig
+    let big_hdr: [u8; 4] = [0x00u8, 0x01u8, 0x00u8, 0x01u8]
+    let it1: BlobIter = BlobIter.new(big_hdr)
+    let got_hdr_big: bool = try {
+        let _ = it1.next()?
+        false
+    } catch {
+        OsmError.HeaderTooBig { size: 65_537u64 } => true,
+        _ => ?,
+    }
+    assert got_hdr_big
+
+    // Zero header length -> InvalidBlobHeader
+    let zero_hdr: [u8; 4] = [0u8; 4]
+    let it2: BlobIter = BlobIter.new(zero_hdr)
+    let got_zero: bool = try {
+        let _ = it2.next()?
+        false
+    } catch {
+        OsmError.InvalidBlobHeader => true,
+        _ => ?,
+    }
+    assert got_zero
+
+    // datasize = 33_554_433 (> 32 MiB) -> BlobTooBig
+    let h_big: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut h_big, 1u32, "OSMData")
+    proto_write_int32(mut h_big, 3u32, 33_554_433i32)
+    let f_big: std.bytes.Bytes = std.bytes.Bytes.new()
+    f_big.push_u32_be(h_big.len().to_u32())
+    f_big.push_bytes(h_big.view_of())
+    let it3: BlobIter = BlobIter.new(f_big.view_of())
+    let got_blob_big: bool = try {
+        let _ = it3.next()?
+        false
+    } catch {
+        OsmError.BlobTooBig { size: 33_554_433u64 } => true,
+        _ => ?,
+    }
+    assert got_blob_big
+
+    // Unsupported compression codecs: LZMA (4), LZ4 (6), ZSTD (7), and Empty
+    let fields: [u32; 3] = [4u32, 6u32, 7u32]
+    let expected_kinds: [u8; 3] = [4u8, 6u8, 7u8]
+    let idx: u64 = 0u64
+    while idx < 3u64 {
+        let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_bytes(mut bb, fields[idx], [0x11u8, 0x22u8])
+        let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_str(mut hb, 1u32, "OSMData")
+        proto_write_int32(mut hb, 3u32, bb.len().to_i32())
+        let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+        frame.push_u32_be(hb.len().to_u32())
+        frame.push_bytes(hb.view_of())
+        frame.push_bytes(bb.view_of())
+
+        let it: BlobIter = BlobIter.new(frame.view_of())
+        let .Some(bv) = it.next()? else { assert false; return }
+        let scratch: [u8; 16] = [0u8; 16]
+        let got_unsup: bool = try {
+            let _ = decode_blob_into(bv, mut scratch, OsmLimits.default())?
+            false
+        } catch {
+            OsmError.UnsupportedCompression { kind } => kind == expected_kinds[idx],
+            _ => ?,
+        }
+        assert got_unsup
+        idx += 1u64
+    }
+
+    // Empty Blob -> EmptyBlob
+    let h_emp: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut h_emp, 1u32, "OSMData")
+    proto_write_int32(mut h_emp, 3u32, 0i32)
+    let f_emp: std.bytes.Bytes = std.bytes.Bytes.new()
+    f_emp.push_u32_be(h_emp.len().to_u32())
+    f_emp.push_bytes(h_emp.view_of())
+    let it_emp: BlobIter = BlobIter.new(f_emp.view_of())
+    let .Some(bv_emp) = it_emp.next()? else { assert false; return }
+    let scratch2: [u8; 16] = [0u8; 16]
+    let got_emp: bool = try {
+        let _ = decode_blob_into(bv_emp, mut scratch2, OsmLimits.default())?
+        false
+    } catch {
+        OsmError.EmptyBlob => true,
+        _ => ?,
+    }
+    assert got_emp
+}
+
+test "blob_raw_size_mismatch_and_zip_bomb_guard" {
+    // Raw blob whose raw_size disagrees with actual raw.len()
+    let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut bb, 1u32, [1u8, 2u8, 3u8])
+    proto_write_int32(mut bb, 2u32, 99i32)
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut hb, 1u32, "OSMData")
+    proto_write_int32(mut hb, 3u32, bb.len().to_i32())
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame.push_u32_be(hb.len().to_u32())
+    frame.push_bytes(hb.view_of())
+    frame.push_bytes(bb.view_of())
+
+    let it: BlobIter = BlobIter.new(frame.view_of())
+    let .Some(bv) = it.next()? else { assert false; return }
+    let got_mismatch: bool = try {
+        let _ = blob_raw_slice(bv, OsmLimits.default())?
+        false
+    } catch {
+        OsmError.RawSizeMismatch { expected: 99u64, actual: 3u64 } => true,
+        _ => ?,
+    }
+    assert got_mismatch
+
+    // Zlib blob with raw_size exceeding OsmLimits -> LimitExceeded before inflation
+    let lim: OsmLimits = OsmLimits {
+        max_blob_header_bytes: MAX_BLOB_HEADER_SIZE,
+        max_blob_compressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_blob_uncompressed_bytes: 50u64,
+        max_string_table_entries: 1024u64,
+        max_elements_per_block: 1024u64,
+    }
+    let big_src: [u8; 256] = [0x41u8; 256]
+    let fz: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_framed_blob("OSMData", big_src, .Zlib, mut fz)?
+    let itz: BlobIter = BlobIter.with_limits(fz.view_of(), lim)
+    let got_bomb: bool = try {
+        let _ = itz.next()?
+        false
+    } catch {
+        OsmError.LimitExceeded { limit: 50u64, actual: 256u64 } => true,
+        _ => ?,
+    }
+    assert got_bomb
+}
+
+test "checked_arithmetic_and_coord_overflow_guards" {
+    assert checked_add_u64(10u64, 20u64)? == 30u64
+    assert checked_sub_u64(20u64, 5u64)? == 15u64
+    assert checked_mul_u64(7u64, 9u64)? == 63u64
+    assert checked_mul_u64(0u64, std.u64.MAX)? == 0u64
+    assert checked_add_i64(-5i64, 12i64)? == 7i64
+    assert checked_sub_i64(5i64, 12i64)? == -7i64
+    assert checked_mul_i64(-3i64, -4i64)? == 12i64
+    assert checked_add_i32(-10i32, 25i32)? == 15i32
+    assert checked_sub_i32(-10i32, 25i32)? == -35i32
+
+    let ov1: bool = try {
+        let _ = checked_add_u64(std.u64.MAX, 1u64)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    let ov2: bool = try {
+        let _ = checked_sub_u64(0u64, 1u64)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    let ov3: bool = try {
+        let _ = checked_mul_i64(-1i64, std.i64.MIN)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    let ov4: bool = try {
+        let _ = checked_sub_i64(0i64, std.i64.MIN)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    let ov5: bool = try {
+        let _ = checked_add_i32(std.i32.MAX, 1i32)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    let ov6: bool = try {
+        let _ = nano_coord(std.i64.MAX, 100i32, 0i64)?
+        false
+    } catch {
+        OsmError.IntegerOverflow => true,
+        _ => ?,
+    }
+    assert ov1 && ov2 && ov3 && ov4 && ov5 && ov6
+}
+
+test "packed_varint_iter_scalars_and_bounds" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_varint(mut b, 0u64)
+    proto_write_varint(mut b, 1u64)
+    proto_write_varint(mut b, 300u64)
+    let it: PackedVarintIter = PackedVarintIter.new(b.view_of())
+    assert it.next_bool()? == .Some(false)
+    assert it.next_bool()? == .Some(true)
+    assert it.next_u32()? == .Some(300u32)
+    assert it.next_u32()? is .None
+    assert it.is_eof()
+
+    // Out-of-range u32 varint (> u32::MAX) must fail InvalidProtobuf
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_varint(mut big, 5_000_000_000u64)
+    let it2: PackedVarintIter = PackedVarintIter.new(big.view_of())
+    let got_oob: bool = try {
+        let _ = it2.next_u32()?
+        false
+    } catch {
+        OsmError.InvalidProtobuf => true,
+        _ => ?,
+    }
+    assert got_oob
+}
+
+test "blob_truncated_trailing_bytes_and_unexpected_type" {
+    // 1..3 trailing bytes at EOF must fail Truncated
+    let t1: [u8; 2] = [0x00u8, 0x01u8]
+    let it1: BlobIter = BlobIter.new(t1)
+    let got_t: bool = try {
+        let _ = it1.next()?
+        false
+    } catch {
+        OsmError.Truncated { needed: 4u64, available: 2u64 } => true,
+        _ => ?,
+    }
+    assert got_t
+
+    // Calling decode_header_block on an OSMData blob fails UnexpectedBlobType
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_framed_blob("OSMData", [0x0Au8, 0x00u8], .Raw, mut f)?
+    let it2: BlobIter = BlobIter.new(f.view_of())
+    let .Some(bv) = it2.next()? else { assert false; return }
+    let got_unexp: bool = try {
+        let _ = decode_header_block(bv, OsmLimits.default())?
+        false
+    } catch {
+        OsmError.UnexpectedBlobType => true,
+        _ => ?,
+    }
+    assert got_unexp
+}

@@ -1,0 +1,726 @@
+/// Canonical OpenStreetMap `.osm.pbf` binary writer (`fileformat.proto` & `osmformat.proto`).
+///
+/// Emits 100% specification-compliant `.osm.pbf` files readable by `b-r-u/osmpbf`, `osmium`,
+/// `osmosis`, and `osmpbf` (this crate), supporting:
+/// - `OSMHeader` (`HeaderBBox`, `required_features`, `optional_features`, `writingprogram`,
+///   `source`, `osmosis_replication_*`)
+/// - Multiple `OSMData` `PrimitiveBlock`s with deduplicated `StringTable` (index `0` always `""`)
+/// - `Node`, delta-encoded `DenseNodes` (with `0`-delimited `keys_vals` and optional `DenseInfo`),
+///   `Way` (with delta `refs` and optional `LocationsOnWays` delta `lat`/`lon`), `Relation`
+///   (with `roles_sid`, delta `memids`, `types`), and `ChangeSet`
+/// - Both `CompressionMode.Raw` and `CompressionMode.Zlib` (RFC 1950 + DEFLATE + Adler-32).
+namespace osmpbf
+
+/// Blob payload compression mode for `OsmPbfWriter`.
+@derive(Copy, Eq, Show)
+pub enum CompressionMode {
+    Raw
+    Zlib
+}
+
+/// Key/value UTF-8 tag pair for writer inputs.
+pub struct TagInput {
+    pub key: str
+    pub val: str
+}
+
+pub fn TagInput.new(key: str, val: str) -> TagInput {
+    TagInput { key: key.clone(), val: val.clone() }
+}
+
+/// Metadata for `Node`, `Way`, `Relation`, or `DenseNodes` (`Info` / `DenseInfo`).
+pub struct InfoInput {
+    pub version: i32
+    pub raw_timestamp: i64
+    pub changeset: i64
+    pub uid: i32
+    pub user: str
+    pub visible: Option<bool>
+}
+
+pub fn InfoInput.new(
+    version: i32,
+    raw_timestamp: i64,
+    changeset: i64,
+    uid: i32,
+    user: str,
+) -> InfoInput {
+    InfoInput {
+        version,
+        raw_timestamp,
+        changeset,
+        uid,
+        user: user.clone(),
+        visible: .None,
+    }
+}
+
+/// Input specification for `OSMHeader` (`HeaderBlock`).
+pub struct HeaderBlockInput {
+    pub bbox: Option<HeaderBBox>
+    pub required_features: Vec<str>
+    pub optional_features: Vec<str>
+    pub writing_program: Option<str>
+    pub source: Option<str>
+    pub osmosis_replication_timestamp: Option<i64>
+    pub osmosis_replication_sequence_number: Option<i64>
+    pub osmosis_replication_base_url: Option<str>
+}
+
+/// Create a default `HeaderBlockInput` advertising `"OsmSchema-V0.6"` and `"DenseNodes"`.
+pub fn HeaderBlockInput.default() -> HeaderBlockInput {
+    let req: Vec<str> = Vec.new()
+    req.push("OsmSchema-V0.6")
+    req.push("DenseNodes")
+    HeaderBlockInput {
+        bbox: .None,
+        required_features: move req,
+        optional_features: Vec.new(),
+        writing_program: .Some("blood-osmpbf/0.1.0"),
+        source: .None,
+        osmosis_replication_timestamp: .None,
+        osmosis_replication_sequence_number: .None,
+        osmosis_replication_base_url: .None,
+    }
+}
+
+/// Input for a single standalone `osmformat.Node`.
+pub struct NodeInput {
+    pub id: i64
+    pub raw_lat: i64
+    pub raw_lon: i64
+    pub tags: Vec<TagInput>
+    pub info: Option<InfoInput>
+}
+
+/// Input for one node inside an `osmformat.DenseNodes` columnar group.
+pub struct DenseNodeInput {
+    pub id: i64
+    pub raw_lat: i64
+    pub raw_lon: i64
+    pub tags: Vec<TagInput>
+    pub info: Option<InfoInput>
+}
+
+/// Input for a single `osmformat.Way`.
+pub struct WayInput {
+    pub id: i64
+    pub tags: Vec<TagInput>
+    pub refs: Vec<i64>
+    /// Optional `LocationsOnWays` raw latitudes (same length as `refs` if non-empty).
+    pub raw_lats: Vec<i64>
+    /// Optional `LocationsOnWays` raw longitudes (same length as `refs` if non-empty).
+    pub raw_lons: Vec<i64>
+    pub info: Option<InfoInput>
+}
+
+/// Input for one member of an `osmformat.Relation`.
+pub struct RelationMemberInput {
+    pub role: str
+    pub member_id: i64
+    pub member_type: MemberType
+}
+
+pub fn RelationMemberInput.new(role: str, member_id: i64, member_type: MemberType) -> RelationMemberInput {
+    RelationMemberInput { role: role.clone(), member_id, member_type }
+}
+
+/// Input for a single `osmformat.Relation`.
+pub struct RelationInput {
+    pub id: i64
+    pub tags: Vec<TagInput>
+    pub members: Vec<RelationMemberInput>
+    pub info: Option<InfoInput>
+}
+
+// ---------------------------------------------------------------------------
+// Blob Framing Encoder (`fileformat.proto`)
+// ---------------------------------------------------------------------------
+
+/// Frame an arbitrary uncompressed message payload as `[u32 BE hdr_len][BlobHeader][Blob]`.
+pub fn write_framed_blob(
+    blob_type: str,
+    uncompressed: [u8],
+    mode: CompressionMode,
+    mut out: std.bytes.Bytes,
+) fails { OsmError } {
+    if uncompressed.len() > MAX_BLOB_DATA_SIZE {
+        fail .BlobTooBig { size: uncompressed.len() }
+    }
+
+    let blob_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    match mode {
+        .Raw => {
+            proto_write_bytes(mut blob_buf, 1u32, uncompressed)
+            proto_write_int32(mut blob_buf, 2u32, uncompressed.len().to_i32())
+        }
+        .Zlib => {
+            let compressed: Vec<u8> = zlib_compress(uncompressed)
+            proto_write_int32(mut blob_buf, 2u32, uncompressed.len().to_i32())
+            proto_write_bytes(mut blob_buf, 3u32, compressed.view_of())
+        }
+    }
+
+    if blob_buf.len() > MAX_BLOB_DATA_SIZE {
+        fail .BlobTooBig { size: blob_buf.len() }
+    }
+
+    let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut hdr_buf, 1u32, blob_type)
+    proto_write_int32(mut hdr_buf, 3u32, blob_buf.len().to_i32())
+
+    if hdr_buf.len() == 0u64 || hdr_buf.len() > MAX_BLOB_HEADER_SIZE {
+        fail .HeaderTooBig { size: hdr_buf.len() }
+    }
+
+    out.push_u32_be(hdr_buf.len().to_u32())
+    out.push_bytes(hdr_buf.view_of())
+    out.push_bytes(blob_buf.view_of())
+}
+
+/// Serialize an `osmformat.HeaderBlock` payload (unframed).
+pub fn encode_header_block(h: HeaderBlockInput) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if h.bbox is .Some(b) {
+        let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_sint64(mut bb, 1u32, b.left)
+        proto_write_sint64(mut bb, 2u32, b.right)
+        proto_write_sint64(mut bb, 3u32, b.top)
+        proto_write_sint64(mut bb, 4u32, b.bottom)
+        proto_write_bytes(mut out, 1u32, bb.view_of())
+    }
+    let i: u64 = 0u64
+    while i < h.required_features.len() {
+        if h.required_features.get_view(i) is .Some(s) {
+            proto_write_str(mut out, 4u32, s)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < h.optional_features.len() {
+        if h.optional_features.get_view(j) is .Some(s) {
+            proto_write_str(mut out, 5u32, s)
+        }
+        j += 1u64
+    }
+    if h.writing_program is .Some(wp) {
+        proto_write_str(mut out, 16u32, wp)
+    }
+    if h.source is .Some(src) {
+        proto_write_str(mut out, 17u32, src)
+    }
+    if h.osmosis_replication_timestamp is .Some(ts) {
+        proto_write_int64(mut out, 32u32, ts)
+    }
+    if h.osmosis_replication_sequence_number is .Some(seq) {
+        proto_write_int64(mut out, 33u32, seq)
+    }
+    if h.osmosis_replication_base_url is .Some(url) {
+        proto_write_str(mut out, 34u32, url)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// PrimitiveBlock Builder with Deduplicated StringTable (index 0 = "")
+// ---------------------------------------------------------------------------
+
+/// Accumulates elements and deduplicates strings for a single `osmformat.PrimitiveBlock`.
+pub struct PrimitiveBlockBuilder {
+    pub strings: Vec<str>
+    pub string_ids: Map<str, u32>
+    pub groups: Vec<Vec<u8>>
+    pub granularity: i32
+    pub lat_offset: i64
+    pub lon_offset: i64
+    pub date_granularity: i32
+}
+
+/// Create a new `PrimitiveBlockBuilder` with spec defaults (`granularity=100`,
+/// `date_granularity=1000`, `lat_offset=0`, `lon_offset=0`) and reserved `stringtable[0] = ""`.
+pub fn PrimitiveBlockBuilder.new() -> PrimitiveBlockBuilder {
+    let strings: Vec<str> = Vec.new()
+    strings.push("")
+    let string_ids: Map<str, u32> = Map.new()
+    string_ids.insert("", 0u32)
+    PrimitiveBlockBuilder {
+        strings: move strings,
+        string_ids: move string_ids,
+        groups: Vec.new(),
+        granularity: DEFAULT_GRANULARITY,
+        lat_offset: 0i64,
+        lon_offset: 0i64,
+        date_granularity: DEFAULT_DATE_GRANULARITY,
+    }
+}
+
+/// Intern a string in the block's `StringTable`, returning its `u32` string ID.
+/// Index `0` is strictly reserved for `""` per `osmformat.proto`.
+pub fn PrimitiveBlockBuilder.intern(mut b: PrimitiveBlockBuilder, s: str) -> u32 fails { OsmError } {
+    if s.len() == 0u64 {
+        return 0u32
+    }
+    if b.string_ids.lookup(s) is .Some(id) {
+        return id
+    }
+    let next_id: u64 = b.strings.len()
+    if next_id > std.i32.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    let id32: u32 = next_id.to_u32()
+    b.strings.push(s.clone())
+    b.string_ids.insert(s.clone(), id32)
+    id32
+}
+
+priv fn encode_info_into(
+    mut b: PrimitiveBlockBuilder,
+    info: InfoInput,
+    mut out: std.bytes.Bytes,
+) fails { OsmError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_int32(mut buf, 1u32, info.version)
+    proto_write_int64(mut buf, 2u32, info.raw_timestamp)
+    proto_write_int64(mut buf, 3u32, info.changeset)
+    proto_write_int32(mut buf, 4u32, info.uid)
+    let usid: u32 = b.intern(info.user)?
+    proto_write_uint32(mut buf, 5u32, usid)
+    if info.visible is .Some(v) {
+        proto_write_bool(mut buf, 6u32, v)
+    }
+    proto_write_bytes(mut out, 4u32, buf.view_of())
+}
+
+/// Append a `PrimitiveGroup` containing standalone `Node` elements.
+pub fn PrimitiveBlockBuilder.add_nodes(
+    mut b: PrimitiveBlockBuilder,
+    nodes: [NodeInput],
+) fails { OsmError } {
+    if nodes.len() == 0u64 {
+        return
+    }
+    let grp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_sint64(mut nb, 1u32, nodes[i].id)
+
+        if nodes[i].tags.len() > 0u64 {
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let t: u64 = 0u64
+            while t < nodes[i].tags.len() {
+                if nodes[i].tags.get_view(t) is .Some(tag) {
+                    let ks: u32 = b.intern(tag.key)?
+                    let vs: u32 = b.intern(tag.val)?
+                    proto_write_varint(mut kb, ks.to_u64())
+                    proto_write_varint(mut vb, vs.to_u64())
+                }
+                t += 1u64
+            }
+            proto_write_bytes(mut nb, 2u32, kb.view_of())
+            proto_write_bytes(mut nb, 3u32, vb.view_of())
+        }
+
+        if nodes[i].info is .Some(info) {
+            encode_info_into(mut b, info, mut nb)?
+        }
+
+        proto_write_sint64(mut nb, 8u32, nodes[i].raw_lat)
+        proto_write_sint64(mut nb, 9u32, nodes[i].raw_lon)
+        proto_write_bytes(mut grp, 1u32, nb.view_of())
+        i += 1u64
+    }
+    b.groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Append a `PrimitiveGroup` containing a delta-encoded `DenseNodes` columnar block.
+///
+/// Automatically delta-encodes `id`, `lat`, `lon`, and `DenseInfo` (`timestamp`, `changeset`,
+/// `uid`, `user_sid`), emits `0`-delimited `keys_vals` (omitted when all nodes are tagless),
+/// and emits `DenseInfo.visible` only when at least one node specifies `.Some(visible)`.
+pub fn PrimitiveBlockBuilder.add_dense_nodes(
+    mut b: PrimitiveBlockBuilder,
+    nodes: [DenseNodeInput],
+) fails { OsmError } {
+    let n: u64 = nodes.len()
+    if n == 0u64 {
+        return
+    }
+
+    let any_tags: bool = false
+    let any_info: bool = false
+    let all_info: bool = true
+    let any_visible: bool = false
+    let c: u64 = 0u64
+    while c < n {
+        if nodes[c].tags.len() > 0u64 {
+            any_tags = true
+        }
+        if nodes[c].info is .Some(info) {
+            any_info = true
+            if info.visible is .Some(_) {
+                any_visible = true
+            }
+        } else {
+            all_info = false
+        }
+        c += 1u64
+    }
+    if any_info && !all_info {
+        fail .InvalidWriterInput
+    }
+
+    let id_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lat_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lon_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kv_b: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let ver_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ts_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cs_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let uid_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let usid_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let vis_b: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let prev_id: i64 = 0i64
+    let prev_lat: i64 = 0i64
+    let prev_lon: i64 = 0i64
+    let prev_ts: i64 = 0i64
+    let prev_cs: i64 = 0i64
+    let prev_uid: i32 = 0i32
+    let prev_usid: i32 = 0i32
+
+    let i: u64 = 0u64
+    while i < n {
+        let did: i64 = checked_sub_i64(nodes[i].id, prev_id)?
+        let dlat: i64 = checked_sub_i64(nodes[i].raw_lat, prev_lat)?
+        let dlon: i64 = checked_sub_i64(nodes[i].raw_lon, prev_lon)?
+        proto_write_varint(mut id_b, zigzag_encode_i64(did))
+        proto_write_varint(mut lat_b, zigzag_encode_i64(dlat))
+        proto_write_varint(mut lon_b, zigzag_encode_i64(dlon))
+        prev_id = nodes[i].id
+        prev_lat = nodes[i].raw_lat
+        prev_lon = nodes[i].raw_lon
+
+        if any_tags {
+            let t: u64 = 0u64
+            while t < nodes[i].tags.len() {
+                if nodes[i].tags.get_view(t) is .Some(tag) {
+                    let ks: u32 = b.intern(tag.key)?
+                    if ks == 0u32 {
+                        fail .InvalidWriterInput
+                    }
+                    let vs: u32 = b.intern(tag.val)?
+                    proto_write_varint(mut kv_b, ks.to_u64())
+                    proto_write_varint(mut kv_b, vs.to_u64())
+                }
+                t += 1u64
+            }
+            // Mandatory 0 delimiter terminating this node's tags
+            kv_b.push_byte(0u8)
+        }
+
+        if any_info {
+            if nodes[i].info is .Some(info) {
+                let usid: i32 = b.intern(info.user)?.to_i32()
+                let dts: i64 = checked_sub_i64(info.raw_timestamp, prev_ts)?
+                let dcs: i64 = checked_sub_i64(info.changeset, prev_cs)?
+                let duid: i32 = checked_sub_i32(info.uid, prev_uid)?
+                let dusid: i32 = checked_sub_i32(usid, prev_usid)?
+                proto_write_varint(mut ver_b, info.version.to_i64().to_u64())
+                proto_write_varint(mut ts_b, zigzag_encode_i64(dts))
+                proto_write_varint(mut cs_b, zigzag_encode_i64(dcs))
+                proto_write_varint(mut uid_b, zigzag_encode_i32(duid).to_u64())
+                proto_write_varint(mut usid_b, zigzag_encode_i32(dusid).to_u64())
+                if any_visible {
+                    let v: bool = info.visible ?? true
+                    vis_b.push_byte(if v { 1u8 } else { 0u8 })
+                }
+                prev_ts = info.raw_timestamp
+                prev_cs = info.changeset
+                prev_uid = info.uid
+                prev_usid = usid
+            }
+        }
+        i += 1u64
+    }
+
+    let dn: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut dn, 1u32, id_b.view_of())
+    if any_info {
+        let di: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_bytes(mut di, 1u32, ver_b.view_of())
+        proto_write_bytes(mut di, 2u32, ts_b.view_of())
+        proto_write_bytes(mut di, 3u32, cs_b.view_of())
+        proto_write_bytes(mut di, 4u32, uid_b.view_of())
+        proto_write_bytes(mut di, 5u32, usid_b.view_of())
+        if any_visible {
+            proto_write_bytes(mut di, 6u32, vis_b.view_of())
+        }
+        proto_write_bytes(mut dn, 5u32, di.view_of())
+    }
+    proto_write_bytes(mut dn, 8u32, lat_b.view_of())
+    proto_write_bytes(mut dn, 9u32, lon_b.view_of())
+    if any_tags {
+        proto_write_bytes(mut dn, 10u32, kv_b.view_of())
+    }
+
+    let grp: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_bytes(mut grp, 2u32, dn.view_of())
+    b.groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Append a `PrimitiveGroup` containing `Way` elements (with delta-encoded `refs` and
+/// optional `LocationsOnWays` delta `lat`/`lon`).
+pub fn PrimitiveBlockBuilder.add_ways(
+    mut b: PrimitiveBlockBuilder,
+    ways: [WayInput],
+) fails { OsmError } {
+    if ways.len() == 0u64 {
+        return
+    }
+    let grp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < ways.len() {
+        let wb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_int64(mut wb, 1u32, ways[i].id)
+
+        if ways[i].tags.len() > 0u64 {
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let t: u64 = 0u64
+            while t < ways[i].tags.len() {
+                if ways[i].tags.get_view(t) is .Some(tag) {
+                    let ks: u32 = b.intern(tag.key)?
+                    let vs: u32 = b.intern(tag.val)?
+                    proto_write_varint(mut kb, ks.to_u64())
+                    proto_write_varint(mut vb, vs.to_u64())
+                }
+                t += 1u64
+            }
+            proto_write_bytes(mut wb, 2u32, kb.view_of())
+            proto_write_bytes(mut wb, 3u32, vb.view_of())
+        }
+
+        if ways[i].info is .Some(info) {
+            encode_info_into(mut b, info, mut wb)?
+        }
+
+        if ways[i].refs.len() > 0u64 {
+            let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let prev_ref: i64 = 0i64
+            let r: u64 = 0u64
+            while r < ways[i].refs.len() {
+                let cur: i64 = ways[i].refs[r]
+                let d: i64 = checked_sub_i64(cur, prev_ref)?
+                proto_write_varint(mut rb, zigzag_encode_i64(d))
+                prev_ref = cur
+                r += 1u64
+            }
+            proto_write_bytes(mut wb, 8u32, rb.view_of())
+        }
+
+        let has_locs: bool = ways[i].raw_lats.len() > 0u64 || ways[i].raw_lons.len() > 0u64
+        if has_locs {
+            if ways[i].raw_lats.len() != ways[i].raw_lons.len()
+                || ways[i].raw_lats.len() != ways[i].refs.len()
+            {
+                fail .InvalidWriterInput
+            }
+            let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let lob: std.bytes.Bytes = std.bytes.Bytes.new()
+            let prev_lat: i64 = 0i64
+            let prev_lon: i64 = 0i64
+            let k: u64 = 0u64
+            while k < ways[i].raw_lats.len() {
+                let clat: i64 = ways[i].raw_lats[k]
+                let clon: i64 = ways[i].raw_lons[k]
+                proto_write_varint(mut lb, zigzag_encode_i64(checked_sub_i64(clat, prev_lat)?))
+                proto_write_varint(mut lob, zigzag_encode_i64(checked_sub_i64(clon, prev_lon)?))
+                prev_lat = clat
+                prev_lon = clon
+                k += 1u64
+            }
+            proto_write_bytes(mut wb, 9u32, lb.view_of())
+            proto_write_bytes(mut wb, 10u32, lob.view_of())
+        }
+
+        proto_write_bytes(mut grp, 3u32, wb.view_of())
+        i += 1u64
+    }
+    b.groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Append a `PrimitiveGroup` containing `Relation` elements (delta-encoded `memids`).
+pub fn PrimitiveBlockBuilder.add_relations(
+    mut b: PrimitiveBlockBuilder,
+    relations: [RelationInput],
+) fails { OsmError } {
+    if relations.len() == 0u64 {
+        return
+    }
+    let grp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < relations.len() {
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_int64(mut rb, 1u32, relations[i].id)
+
+        if relations[i].tags.len() > 0u64 {
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let t: u64 = 0u64
+            while t < relations[i].tags.len() {
+                if relations[i].tags.get_view(t) is .Some(tag) {
+                    let ks: u32 = b.intern(tag.key)?
+                    let vs: u32 = b.intern(tag.val)?
+                    proto_write_varint(mut kb, ks.to_u64())
+                    proto_write_varint(mut vb, vs.to_u64())
+                }
+                t += 1u64
+            }
+            proto_write_bytes(mut rb, 2u32, kb.view_of())
+            proto_write_bytes(mut rb, 3u32, vb.view_of())
+        }
+
+        if relations[i].info is .Some(info) {
+            encode_info_into(mut b, info, mut rb)?
+        }
+
+        if relations[i].members.len() > 0u64 {
+            let role_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let mem_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let type_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let prev_mem: i64 = 0i64
+            let m: u64 = 0u64
+            while m < relations[i].members.len() {
+                if relations[i].members.get_view(m) is .Some(mem) {
+                    let rsid: u32 = b.intern(mem.role)?
+                    let dmem: i64 = checked_sub_i64(mem.member_id, prev_mem)?
+                    proto_write_varint(mut role_b, rsid.to_u64())
+                    proto_write_varint(mut mem_b, zigzag_encode_i64(dmem))
+                    proto_write_varint(mut type_b, mem.member_type.to_u8().to_u64())
+                    prev_mem = mem.member_id
+                }
+                m += 1u64
+            }
+            proto_write_bytes(mut rb, 8u32, role_b.view_of())
+            proto_write_bytes(mut rb, 9u32, mem_b.view_of())
+            proto_write_bytes(mut rb, 10u32, type_b.view_of())
+        }
+
+        proto_write_bytes(mut grp, 4u32, rb.view_of())
+        i += 1u64
+    }
+    b.groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Append a `PrimitiveGroup` containing legacy `ChangeSet` IDs.
+pub fn PrimitiveBlockBuilder.add_changesets(
+    mut b: PrimitiveBlockBuilder,
+    ids: [i64],
+) {
+    if ids.len() == 0u64 {
+        return
+    }
+    let grp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_int64(mut cb, 1u32, ids[i])
+        proto_write_bytes(mut grp, 5u32, cb.view_of())
+        i += 1u64
+    }
+    b.groups.push(std.bytes.Bytes.into_vec(move grp))
+}
+
+/// Serialize this `PrimitiveBlockBuilder` into an uncompressed `osmformat.PrimitiveBlock`.
+pub fn PrimitiveBlockBuilder.encode(b: PrimitiveBlockBuilder) -> Vec<u8> fails { OsmError } {
+    if b.granularity <= 0i32 || b.date_granularity <= 0i32 {
+        fail .InvalidWriterInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let st_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let si: u64 = 0u64
+    while si < b.strings.len() {
+        if b.strings.get_view(si) is .Some(s) {
+            proto_write_str(mut st_buf, 1u32, s)
+        }
+        si += 1u64
+    }
+    proto_write_bytes(mut out, 1u32, st_buf.view_of())
+
+    let gi: u64 = 0u64
+    while gi < b.groups.len() {
+        if b.groups.get_view(gi) is .Some(g) {
+            proto_write_bytes(mut out, 2u32, g.view_of())
+        }
+        gi += 1u64
+    }
+
+    if b.granularity != DEFAULT_GRANULARITY {
+        proto_write_int32(mut out, 17u32, b.granularity)
+    }
+    if b.date_granularity != DEFAULT_DATE_GRANULARITY {
+        proto_write_int32(mut out, 18u32, b.date_granularity)
+    }
+    if b.lat_offset != 0i64 {
+        proto_write_int64(mut out, 19u32, b.lat_offset)
+    }
+    if b.lon_offset != 0i64 {
+        proto_write_int64(mut out, 20u32, b.lon_offset)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Complete `.osm.pbf` File Writer (`OsmPbfWriter`)
+// ---------------------------------------------------------------------------
+
+/// Canonical `.osm.pbf` multi-block file writer supporting `Raw` and `Zlib` compression.
+pub struct OsmPbfWriter {
+    pub out: std.bytes.Bytes
+    pub mode: CompressionMode
+    pub header_written: bool
+}
+
+/// Create a new `OsmPbfWriter` in the specified `CompressionMode` (`Raw` or `Zlib`).
+pub fn OsmPbfWriter.new(mode: CompressionMode) -> OsmPbfWriter {
+    OsmPbfWriter {
+        out: std.bytes.Bytes.new(),
+        mode,
+        header_written: false,
+    }
+}
+
+/// Write the leading `OSMHeader` fileblock. Must be called once before `write_primitive_block`.
+pub fn OsmPbfWriter.write_header(mut w: OsmPbfWriter, header: HeaderBlockInput) fails { OsmError } {
+    if w.header_written {
+        fail .InvalidWriterInput
+    }
+    let payload: Vec<u8> = encode_header_block(header)
+    write_framed_blob("OSMHeader", payload.view_of(), w.mode, mut w.out)?
+    w.header_written = true
+}
+
+/// Write one `OSMData` fileblock from a populated `PrimitiveBlockBuilder`.
+pub fn OsmPbfWriter.write_primitive_block(
+    mut w: OsmPbfWriter,
+    block: PrimitiveBlockBuilder,
+) fails { OsmError } {
+    if !w.header_written {
+        fail .InvalidWriterInput
+    }
+    let payload: Vec<u8> = block.encode()?
+    write_framed_blob("OSMData", payload.view_of(), w.mode, mut w.out)?
+}
+
+/// Consume the writer and return the complete `.osm.pbf` file bytes.
+pub fn OsmPbfWriter.finish(move w: OsmPbfWriter) -> Vec<u8> fails { OsmError } {
+    if !w.header_written {
+        fail .InvalidWriterInput
+    }
+    std.bytes.Bytes.into_vec(move w.out)
+}

@@ -1,0 +1,408 @@
+/// Zero-allocation Protobuf v2 wire reader, packed varint stream iterator, and
+/// canonical Protobuf wire writer helpers for OpenStreetMap PBF (`fileformat.proto`
+/// and `osmformat.proto`).
+namespace osmpbf
+
+pub const WIRE_VARINT: u8 = 0u8
+pub const WIRE_FIXED64: u8 = 1u8
+pub const WIRE_LEN: u8 = 2u8
+pub const WIRE_FIXED32: u8 = 5u8
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Protobuf Wire Reader
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation protobuf wire cursor borrowing `[u8]`.
+@derive(Copy, Eq)
+pub struct ProtoReader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn ProtoReader.new(data: [u8]) -> ProtoReader from { data } {
+    ProtoReader { data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ProtoReader.remaining(r: ProtoReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+@inline(always)
+pub fn ProtoReader.is_eof(r: ProtoReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Read an unsigned base-128 LEB128 varint (up to 10 bytes / 64 bits).
+@inline
+pub fn ProtoReader.read_varint_u64(mut r: ProtoReader) -> u64 fails { OsmError } {
+    let n: u64 = r.data.len()
+    if r.pos >= n {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    // Fast path for 1-byte varints (0..=127, dominant in tags/deltas/keys_vals)
+    let b0: u8 = r.data[r.pos]
+    r.pos += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u64()
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    loop {
+        if r.pos >= n {
+            fail .Truncated { needed: 1u64, available: 0u64 }
+        }
+        let b: u8 = r.data[r.pos]
+        r.pos += 1u64
+        if shift == 63u64 {
+            if (b & 0xFEu8) != 0u8 {
+                fail .InvalidProtobuf
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return result
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+}
+
+/// Read an unsigned 32-bit varint (`uint32`), checking 32-bit bounds.
+@inline(always)
+pub fn ProtoReader.read_varint_u32(mut r: ProtoReader) -> u32 fails { OsmError } {
+    let v: u64 = r.read_varint_u64()?
+    if v > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    v.to_u32()
+}
+
+/// Read a signed 64-bit two's-complement varint (`int64`).
+@inline(always)
+pub fn ProtoReader.read_varint_i64(mut r: ProtoReader) -> i64 fails { OsmError } {
+    r.read_varint_u64()?.to_i64()
+}
+
+/// Read a signed 32-bit two's-complement varint (`int32`, sign-extended to 64 bits on wire when negative).
+@inline(always)
+pub fn ProtoReader.read_varint_i32(mut r: ProtoReader) -> i32 fails { OsmError } {
+    let v: i64 = r.read_varint_u64()?.to_i64()
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail .InvalidProtobuf
+    }
+    v.to_i32()
+}
+
+/// Read a zigzag-encoded signed 64-bit varint (`sint64`).
+@inline(always)
+pub fn ProtoReader.read_sint64(mut r: ProtoReader) -> i64 fails { OsmError } {
+    zigzag_decode_u64(r.read_varint_u64()?)
+}
+
+/// Read a zigzag-encoded signed 32-bit varint (`sint32`).
+@inline(always)
+pub fn ProtoReader.read_sint32(mut r: ProtoReader) -> i32 fails { OsmError } {
+    let v: u64 = r.read_varint_u64()?
+    if v > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    zigzag_decode_u32(v.to_u32())
+}
+
+/// Read a protobuf `bool` varint (`0` -> `false`, non-zero -> `true`).
+@inline(always)
+pub fn ProtoReader.read_bool(mut r: ProtoReader) -> bool fails { OsmError } {
+    r.read_varint_u64()? != 0u64
+}
+
+/// Read the next `(field_number, wire_type)` tag, or `.None` at EOF.
+@inline
+pub fn ProtoReader.read_tag(mut r: ProtoReader) -> Option<(u32, u8)> fails { OsmError } {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let raw: u64 = r.read_varint_u64()?
+    let wire_type: u8 = (raw & 7u64).to_u8()
+    let field_num_u64: u64 = raw >> 3u64
+    if field_num_u64 == 0u64 || field_num_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    if wire_type != WIRE_VARINT
+        && wire_type != WIRE_FIXED64
+        && wire_type != WIRE_LEN
+        && wire_type != WIRE_FIXED32
+    {
+        fail .InvalidProtobuf
+    }
+    .Some((field_num_u64.to_u32(), wire_type))
+}
+
+@inline
+pub fn ProtoReader.read_fixed32(mut r: ProtoReader) -> u32 fails { OsmError } {
+    let rem: u64 = r.data.len() - r.pos
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let v: u32 = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+@inline
+pub fn ProtoReader.read_fixed64(mut r: ProtoReader) -> u64 fails { OsmError } {
+    let rem: u64 = r.data.len() - r.pos
+    if rem < 8u64 {
+        fail .Truncated { needed: 8u64, available: rem }
+    }
+    let v: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+/// Read a length-delimited byte range `(start, end)` relative to `r.data` without borrowing `r`.
+@inline
+pub fn ProtoReader.read_bytes_span(mut r: ProtoReader) -> (u64, u64) fails { OsmError } {
+    let len: u64 = r.read_varint_u64()?
+    let rem: u64 = r.data.len() - r.pos
+    if len > rem {
+        fail .Truncated { needed: len, available: rem }
+    }
+    let start: u64 = r.pos
+    r.pos += len
+    (start, r.pos)
+}
+
+/// Read a length-delimited UTF-8 byte range `(start, end)` relative to `r.data`, validating UTF-8.
+@inline
+pub fn ProtoReader.read_utf8_span(mut r: ProtoReader) -> (u64, u64) fails { OsmError } {
+    let (start, end): (u64, u64) = r.read_bytes_span()?
+    if !std.bytes.is_valid_utf8(r.data[start..end]) {
+        fail .InvalidUtf8
+    }
+    (start, end)
+}
+
+/// Read a length-delimited byte slice without allocating.
+@inline
+pub fn ProtoReader.read_bytes_view(mut r: ProtoReader) -> [u8] from { r } fails { OsmError } {
+    let (start, end): (u64, u64) = r.read_bytes_span()?
+    r.data[start..end]
+}
+
+/// Read a length-delimited byte slice and validate UTF-8 without allocating.
+@inline
+pub fn ProtoReader.read_utf8_bytes(mut r: ProtoReader) -> [u8] from { r } fails { OsmError } {
+    let (start, end): (u64, u64) = r.read_utf8_span()?
+    r.data[start..end]
+}
+
+/// Read a length-delimited UTF-8 owned `str`.
+pub fn ProtoReader.read_str(mut r: ProtoReader) -> str fails { OsmError } {
+    let raw: [u8] = r.read_bytes_view()?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+/// Skip an unknown or unneeded field according to its wire type.
+pub fn ProtoReader.skip_field(mut r: ProtoReader, wire_type: u8) fails { OsmError } {
+    match wire_type {
+        0u8 => {
+            let _ = r.read_varint_u64()?
+        }
+        1u8 => {
+            let _ = r.read_fixed64()?
+        }
+        2u8 => {
+            let _ = r.read_bytes_view()?
+        }
+        5u8 => {
+            let _ = r.read_fixed32()?
+        }
+        _ => fail .InvalidProtobuf,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Packed Varint Stream Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation cursor over a protobuf `[packed = true]` varint byte slice.
+@derive(Copy, Eq)
+pub struct PackedVarintIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn PackedVarintIter.new(data: [u8]) -> PackedVarintIter from { data } {
+    PackedVarintIter { data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn PackedVarintIter.empty() -> PackedVarintIter {
+    PackedVarintIter { data: [], pos: 0u64 }
+}
+
+@inline(always)
+pub fn PackedVarintIter.is_eof(it: PackedVarintIter) -> bool {
+    it.pos >= it.data.len()
+}
+
+@inline(always)
+pub fn PackedVarintIter.remaining(it: PackedVarintIter) -> u64 {
+    it.data.len() - it.pos
+}
+
+/// Decode next unsigned 64-bit varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_u64(mut it: PackedVarintIter) -> Option<u64> fails { OsmError } {
+    let n: u64 = it.data.len()
+    if it.pos >= n {
+        return .None
+    }
+    let b0: u8 = it.data[it.pos]
+    it.pos += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some(b0.to_u64())
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    loop {
+        if it.pos >= n {
+            fail .Truncated { needed: 1u64, available: 0u64 }
+        }
+        let b: u8 = it.data[it.pos]
+        it.pos += 1u64
+        if shift == 63u64 {
+            if (b & 0xFEu8) != 0u8 {
+                fail .InvalidProtobuf
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return .Some(result)
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7u64
+    }
+}
+
+/// Decode next `uint32` varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_u32(mut it: PackedVarintIter) -> Option<u32> fails { OsmError } {
+    let .Some(v) = it.next_u64()? else { return .None }
+    if v > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    .Some(v.to_u32())
+}
+
+/// Decode next `int32` varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_i32(mut it: PackedVarintIter) -> Option<i32> fails { OsmError } {
+    let .Some(v) = it.next_u64()? else { return .None }
+    let s: i64 = v.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() {
+        fail .InvalidProtobuf
+    }
+    .Some(s.to_i32())
+}
+
+/// Decode next zigzag `sint64` varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_sint64(mut it: PackedVarintIter) -> Option<i64> fails { OsmError } {
+    let .Some(v) = it.next_u64()? else { return .None }
+    .Some(zigzag_decode_u64(v))
+}
+
+/// Decode next zigzag `sint32` varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_sint32(mut it: PackedVarintIter) -> Option<i32> fails { OsmError } {
+    let .Some(v) = it.next_u64()? else { return .None }
+    if v > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    .Some(zigzag_decode_u32(v.to_u32()))
+}
+
+/// Decode next `bool` varint, or `.None` at EOF.
+@inline
+pub fn PackedVarintIter.next_bool(mut it: PackedVarintIter) -> Option<bool> fails { OsmError } {
+    let .Some(v) = it.next_u64()? else { return .None }
+    .Some(v != 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf Wire Writer Helpers
+// ---------------------------------------------------------------------------
+
+pub fn proto_write_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    loop {
+        let low: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+    }
+}
+
+@inline(always)
+pub fn proto_write_tag(mut out: std.bytes.Bytes, field_num: u32, wire_type: u8) {
+    let key: u64 = (field_num.to_u64() << 3u64) | wire_type.to_u64()
+    proto_write_varint(mut out, key)
+}
+
+pub fn proto_write_uint64(mut out: std.bytes.Bytes, field_num: u32, value: u64) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value)
+}
+
+pub fn proto_write_uint32(mut out: std.bytes.Bytes, field_num: u32, value: u32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value.to_u64())
+}
+
+pub fn proto_write_int32(mut out: std.bytes.Bytes, field_num: u32, value: i32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value.to_i64().to_u64())
+}
+
+pub fn proto_write_int64(mut out: std.bytes.Bytes, field_num: u32, value: i64) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value.to_u64())
+}
+
+pub fn proto_write_sint32(mut out: std.bytes.Bytes, field_num: u32, value: i32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, zigzag_encode_i32(value).to_u64())
+}
+
+pub fn proto_write_sint64(mut out: std.bytes.Bytes, field_num: u32, value: i64) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, zigzag_encode_i64(value))
+}
+
+pub fn proto_write_bool(mut out: std.bytes.Bytes, field_num: u32, value: bool) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    out.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+pub fn proto_write_bytes(mut out: std.bytes.Bytes, field_num: u32, bytes: [u8]) {
+    proto_write_tag(mut out, field_num, WIRE_LEN)
+    proto_write_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+pub fn proto_write_str(mut out: std.bytes.Bytes, field_num: u32, s: str) {
+    proto_write_tag(mut out, field_num, WIRE_LEN)
+    proto_write_varint(mut out, s.len())
+    out.push_str(s)
+}

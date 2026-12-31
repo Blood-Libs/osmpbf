@@ -1,0 +1,363 @@
+/// OpenStreetMap PBF `OSMHeader` (`HeaderBlock` & `HeaderBBox`) zero-allocation
+/// view parser, feature iterator, and owned representation (`osmformat.proto`).
+namespace osmpbf
+
+/// Bounding box stored in `HeaderBlock.bbox` (exact nanodegrees `sint64`).
+///
+/// Per `osmformat.proto`, `HeaderBBox` coordinates are always in nanodegrees (`10^-9` deg)
+/// and do NOT obey `PrimitiveBlock.granularity`.
+@derive(Copy, Eq, Show)
+pub struct HeaderBBox {
+    pub left: i64
+    pub right: i64
+    pub top: i64
+    pub bottom: i64
+}
+
+@inline(always)
+pub fn HeaderBBox.left_deg(b: HeaderBBox) -> f64 {
+    nano_to_deg(b.left)
+}
+
+@inline(always)
+pub fn HeaderBBox.right_deg(b: HeaderBBox) -> f64 {
+    nano_to_deg(b.right)
+}
+
+@inline(always)
+pub fn HeaderBBox.top_deg(b: HeaderBBox) -> f64 {
+    nano_to_deg(b.top)
+}
+
+@inline(always)
+pub fn HeaderBBox.bottom_deg(b: HeaderBBox) -> f64 {
+    nano_to_deg(b.bottom)
+}
+
+/// Parse an `osmformat.HeaderBBox` message zero-copy.
+pub fn parse_header_bbox(raw: [u8]) -> HeaderBBox fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let left: i64 = 0i64
+    let right: i64 = 0i64
+    let top: i64 = 0i64
+    let bottom: i64 = 0i64
+    let has_left: bool = false
+    let has_right: bool = false
+    let has_top: bool = false
+    let has_bottom: bool = false
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                left = r.read_sint64()?
+                has_left = true
+            }
+            2u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                right = r.read_sint64()?
+                has_right = true
+            }
+            3u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                top = r.read_sint64()?
+                has_top = true
+            }
+            4u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                bottom = r.read_sint64()?
+                has_bottom = true
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_left {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    if !has_right {
+        fail .MissingRequiredField { field_id: 2u32 }
+    }
+    if !has_top {
+        fail .MissingRequiredField { field_id: 3u32 }
+    }
+    if !has_bottom {
+        fail .MissingRequiredField { field_id: 4u32 }
+    }
+
+    HeaderBBox { left, right, top, bottom }
+}
+
+/// Zero-allocation iterator over `required_features` (field 4) or `optional_features` (field 5)
+/// inside a validated `HeaderBlockView`.
+@derive(Copy, Eq)
+pub struct HeaderFeatureIter {
+    pub r: ProtoReader
+    pub target_field: u32
+}
+
+/// Return the next UTF-8 feature name slice, or `.None` at EOF.
+pub fn HeaderFeatureIter.next(mut it: HeaderFeatureIter) -> Option<[u8]> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == it.target_field {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let raw: [u8] = it.r.read_utf8_bytes()?
+            return .Some(raw)
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+/// Zero-allocation view over a decoded `osmformat.HeaderBlock` message.
+@derive(Copy, Eq)
+pub struct HeaderBlockView {
+    pub raw: [u8]
+    pub bbox: Option<HeaderBBox>
+    pub required_features_count: u64
+    pub optional_features_count: u64
+    pub writing_program_bytes: [u8]
+    pub has_writing_program: bool
+    pub source_bytes: [u8]
+    pub has_source: bool
+    pub osmosis_replication_timestamp: Option<i64>
+    pub osmosis_replication_sequence_number: Option<i64>
+    pub osmosis_replication_base_url_bytes: [u8]
+    pub has_osmosis_replication_base_url: bool
+}
+
+/// Parse and validate an `osmformat.HeaderBlock` message with zero heap allocations.
+pub fn HeaderBlockView.parse(raw: [u8]) -> HeaderBlockView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let bbox: Option<HeaderBBox> = .None
+    let req_count: u64 = 0u64
+    let opt_count: u64 = 0u64
+    let writing_program_bytes: [u8] = []
+    let has_writing_program: bool = false
+    let source_bytes: [u8] = []
+    let has_source: bool = false
+    let repl_ts: Option<i64> = .None
+    let repl_seq: Option<i64> = .None
+    let repl_url_bytes: [u8] = []
+    let has_repl_url: bool = false
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let sub: [u8] = r.read_bytes_view()?
+                bbox = .Some(parse_header_bbox(sub)?)
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = r.read_utf8_bytes()?
+                req_count += 1u64
+            }
+            5u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = r.read_utf8_bytes()?
+                opt_count += 1u64
+            }
+            16u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_utf8_span()?
+                writing_program_bytes = raw[s..e]
+                has_writing_program = true
+            }
+            17u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_utf8_span()?
+                source_bytes = raw[s..e]
+                has_source = true
+            }
+            32u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                repl_ts = .Some(r.read_varint_i64()?)
+            }
+            33u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                repl_seq = .Some(r.read_varint_i64()?)
+            }
+            34u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_utf8_span()?
+                repl_url_bytes = raw[s..e]
+                has_repl_url = true
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    HeaderBlockView {
+        raw,
+        bbox,
+        required_features_count: req_count,
+        optional_features_count: opt_count,
+        writing_program_bytes,
+        has_writing_program,
+        source_bytes,
+        has_source,
+        osmosis_replication_timestamp: repl_ts,
+        osmosis_replication_sequence_number: repl_seq,
+        osmosis_replication_base_url_bytes: repl_url_bytes,
+        has_osmosis_replication_base_url: has_repl_url,
+    }
+}
+
+/// Zero-alloc iterator over `required_features` (e.g. `"OsmSchema-V0.6"`, `"DenseNodes"`).
+@inline(always)
+pub fn HeaderBlockView.required_features(h: HeaderBlockView) -> HeaderFeatureIter from { h } {
+    HeaderFeatureIter { r: ProtoReader.new(h.raw), target_field: 4u32 }
+}
+
+/// Zero-alloc iterator over `optional_features` (e.g. `"LocationsOnWays"`, `"Sort.Type_then_ID"`).
+@inline(always)
+pub fn HeaderBlockView.optional_features(h: HeaderBlockView) -> HeaderFeatureIter from { h } {
+    HeaderFeatureIter { r: ProtoReader.new(h.raw), target_field: 5u32 }
+}
+
+/// Check zero-alloc whether `required_features` contains `feature`.
+pub fn HeaderBlockView.has_required_feature(h: HeaderBlockView, feature: str) -> bool fails { OsmError } {
+    let it: HeaderFeatureIter = h.required_features()
+    loop {
+        let .Some(f) = it.next()? else { return false }
+        if bytes_eq_str(f, feature) {
+            return true
+        }
+    }
+}
+
+/// Check zero-alloc whether `optional_features` contains `feature`.
+pub fn HeaderBlockView.has_optional_feature(h: HeaderBlockView, feature: str) -> bool fails { OsmError } {
+    let it: HeaderFeatureIter = h.optional_features()
+    loop {
+        let .Some(f) = it.next()? else { return false }
+        if bytes_eq_str(f, feature) {
+            return true
+        }
+    }
+}
+
+/// Owned representation of an `osmformat.HeaderBlock`.
+pub struct HeaderBlock {
+    pub bbox: Option<HeaderBBox>
+    pub required_features: Vec<str>
+    pub optional_features: Vec<str>
+    pub writing_program: Option<str>
+    pub source: Option<str>
+    pub osmosis_replication_timestamp: Option<i64>
+    pub osmosis_replication_sequence_number: Option<i64>
+    pub osmosis_replication_base_url: Option<str>
+}
+
+/// Convert a zero-copy `HeaderBlockView` into an owned `HeaderBlock`.
+pub fn HeaderBlockView.to_owned(h: HeaderBlockView) -> HeaderBlock fails { OsmError } {
+    let req: Vec<str> = Vec.with_capacity<str>(h.required_features_count)
+    let rit: HeaderFeatureIter = h.required_features()
+    loop {
+        let .Some(raw) = rit.next()? else { break }
+        let s: str = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail .InvalidUtf8,
+        }
+        req.push(move s)
+    }
+
+    let opt: Vec<str> = Vec.with_capacity<str>(h.optional_features_count)
+    let oit: HeaderFeatureIter = h.optional_features()
+    loop {
+        let .Some(raw) = oit.next()? else { break }
+        let s: str = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail .InvalidUtf8,
+        }
+        opt.push(move s)
+    }
+
+    let wp: Option<str> = if h.has_writing_program {
+        let s: str = std.text.from_utf8_slice(h.writing_program_bytes) catch {
+            std.Malformed { .. } => fail .InvalidUtf8,
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
+
+    let src: Option<str> = if h.has_source {
+        let s: str = std.text.from_utf8_slice(h.source_bytes) catch {
+            std.Malformed { .. } => fail .InvalidUtf8,
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
+
+    let url: Option<str> = if h.has_osmosis_replication_base_url {
+        let s: str = std.text.from_utf8_slice(h.osmosis_replication_base_url_bytes) catch {
+            std.Malformed { .. } => fail .InvalidUtf8,
+        }
+        .Some(move s)
+    } else {
+        .None
+    }
+
+    HeaderBlock {
+        bbox: h.bbox,
+        required_features: move req,
+        optional_features: move opt,
+        writing_program: move wp,
+        source: move src,
+        osmosis_replication_timestamp: h.osmosis_replication_timestamp,
+        osmosis_replication_sequence_number: h.osmosis_replication_sequence_number,
+        osmosis_replication_base_url: move url,
+    }
+}
+
+/// Parse an `osmformat.HeaderBlock` directly from uncompressed payload bytes into an owned `HeaderBlock`.
+pub fn HeaderBlock.parse(raw: [u8]) -> HeaderBlock fails { OsmError } {
+    let view: HeaderBlockView = HeaderBlockView.parse(raw)?
+    view.to_owned()?
+}
+
+/// Decode an `OSMHeader` `BlobView` (`Raw` or `Zlib`) directly into an owned `HeaderBlock`.
+pub fn decode_header_block(blob: BlobView, limits: OsmLimits) -> HeaderBlock fails { OsmError } {
+    if blob.header.kind != .OsmHeader {
+        fail .UnexpectedBlobType
+    }
+    match blob.compression {
+        .Raw => {
+            let raw: [u8] = blob_raw_slice(blob, limits)?
+            HeaderBlock.parse(raw)?
+        }
+        _ => {
+            let buf: Vec<u8> = decode_blob_vec(blob, limits)?
+            HeaderBlock.parse(buf.view_of())?
+        }
+    }
+}

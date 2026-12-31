@@ -1,0 +1,779 @@
+/// Multi-block `OsmPbfWriter` round-trip tests (`Raw` & `Zlib`), strict
+/// `@budget(max_heap_allocs: 0)` zero-allocation proofs across `BlobIter`,
+/// `HeaderBlockView`, `StringTableIndex`, `DenseNodeIter`, `WayRefIter`,
+/// `RelationMemberIter`, `OsmRawElementIter`, and ZLIB `decode_blob_into`,
+/// plus `std.Tape` property round-trip tests and zero-trap fuzz tests.
+namespace osmpbf
+
+priv fn build_sample_pbf(mode: CompressionMode) -> Vec<u8> fails { OsmError } {
+    let w: OsmPbfWriter = OsmPbfWriter.new(mode)
+    let hdr: HeaderBlockInput = HeaderBlockInput.default()
+    hdr.bbox = .Some(HeaderBBox {
+        left: -46_700_000_000i64,
+        right: -46_600_000_000i64,
+        top: -23_500_000_000i64,
+        bottom: -23_600_000_000i64,
+    })
+    hdr.optional_features.push("LocationsOnWays")
+    w.write_header(hdr)?
+
+    // Block 1: DenseNodes + standalone Node
+    let b1: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let dns: Vec<DenseNodeInput> = Vec.new()
+    let k: i64 = 0i64
+    while k < 12i64 {
+        let tags: Vec<TagInput> = Vec.new()
+        if (k % 3i64) == 0i64 {
+            tags.push(TagInput.new("highway", "crossing"))
+            tags.push(TagInput.new("crossing", "marked"))
+        } else if (k % 3i64) == 1i64 {
+            tags.push(TagInput.new("amenity", "bench"))
+        }
+        dns.push(DenseNodeInput {
+            id: 1000i64 + k * 7i64,
+            raw_lat: -235_500_000i64 + k * 120i64,
+            raw_lon: -466_300_000i64 - k * 85i64,
+            tags: move tags,
+            info: .Some(InfoInput.new(1i32 + (k % 4i64).to_i32(), 1_700_000_000i64 + k * 10i64, 500i64 + k, 10i32 + (k % 3i64).to_i32(), "mapper")),
+        })
+        k += 1i64
+    }
+    b1.add_dense_nodes(dns.view_of())?
+
+    let snodes: Vec<NodeInput> = Vec.new()
+    let stags: Vec<TagInput> = Vec.new()
+    stags.push(TagInput.new("place", "suburb"))
+    snodes.push(NodeInput {
+        id: 99_001i64,
+        raw_lat: -235_550_000i64,
+        raw_lon: -466_350_000i64,
+        tags: move stags,
+        info: .None,
+    })
+    b1.add_nodes(snodes.view_of())?
+    w.write_primitive_block(b1)?
+
+    // Block 2: Ways + Relations + ChangeSets
+    let b2: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let ways: Vec<WayInput> = Vec.new()
+    let wt: Vec<TagInput> = Vec.new()
+    wt.push(TagInput.new("highway", "residential"))
+    wt.push(TagInput.new("name", "Rua das Flores"))
+    let wr: Vec<i64> = Vec.new()
+    wr.push(1000i64)
+    wr.push(1007i64)
+    wr.push(1014i64)
+    wr.push(1000i64)
+    let wlat: Vec<i64> = Vec.new()
+    wlat.push(-235_500_000i64)
+    wlat.push(-235_499_880i64)
+    wlat.push(-235_499_760i64)
+    wlat.push(-235_500_000i64)
+    let wlon: Vec<i64> = Vec.new()
+    wlon.push(-466_300_000i64)
+    wlon.push(-466_300_085i64)
+    wlon.push(-466_300_170i64)
+    wlon.push(-466_300_000i64)
+    ways.push(WayInput {
+        id: 20_001i64,
+        tags: move wt,
+        refs: move wr,
+        raw_lats: move wlat,
+        raw_lons: move wlon,
+        info: .Some(InfoInput.new(2i32, 1_700_001_000i64, 600i64, 12i32, "road_editor")),
+    })
+    b2.add_ways(ways.view_of())?
+
+    let rels: Vec<RelationInput> = Vec.new()
+    let rt: Vec<TagInput> = Vec.new()
+    rt.push(TagInput.new("type", "route"))
+    rt.push(TagInput.new("route", "bus"))
+    let rm: Vec<RelationMemberInput> = Vec.new()
+    rm.push(RelationMemberInput.new("stop", 1000i64, .Node))
+    rm.push(RelationMemberInput.new("forward", 20_001i64, .Way))
+    rm.push(RelationMemberInput.new("subroute", 30_000i64, .Relation))
+    rels.push(RelationInput {
+        id: 30_001i64,
+        tags: move rt,
+        members: move rm,
+        info: .None,
+    })
+    b2.add_relations(rels.view_of())?
+    b2.add_changesets([88_001i64])
+    w.write_primitive_block(b2)?
+
+    w.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-Block Round-Trip Tests (`Raw` and `Zlib`)
+// ---------------------------------------------------------------------------
+
+test "writer_multi_block_roundtrip_raw_and_zlib_osm_reader" {
+    let modes: [CompressionMode; 2] = [.Raw, .Zlib]
+    let m: u64 = 0u64
+    while m < 2u64 {
+        let pbf: Vec<u8> = build_sample_pbf(modes[m])?
+        let reader: OsmReader = OsmReader.from_bytes(pbf.view_of(), OsmLimits.default())
+
+        let headers: u64 = 0u64
+        let data_blocks: u64 = 0u64
+        let dense_count: u64 = 0u64
+        let node_count: u64 = 0u64
+        let way_count: u64 = 0u64
+        let rel_count: u64 = 0u64
+        let cs_count: u64 = 0u64
+        let tag_count: u64 = 0u64
+        let ref_count: u64 = 0u64
+        let mem_count: u64 = 0u64
+
+        loop {
+            let .Some(kind) = reader.next_block()? else { break }
+            match kind {
+                .OsmHeader => {
+                    let hv: HeaderBlockView = reader.header_view()?
+                    assert hv.bbox is .Some(_)
+                    assert hv.has_required_feature("OsmSchema-V0.6")?
+                    assert hv.has_required_feature("DenseNodes")?
+                    assert hv.has_optional_feature("LocationsOnWays")?
+                    headers += 1u64
+                }
+                .OsmData => {
+                    let bv: PrimitiveBlockView = reader.primitive_block_view()?
+                    let offs: [u32; 64] = [0u32; 64]
+                    let lens: [u32; 64] = [0u32; 64]
+                    let st_n: u64 = index_string_table_utf8_into(bv.stringtable_raw, mut offs, mut lens, OsmLimits.default())?
+                    let st: StringTableIndex = StringTableIndex.from_slices(bv.stringtable_raw, offs, lens, st_n)
+
+                    let eit: PrimitiveBlockElementIter = bv.elements(OsmLimits.default())
+                    loop {
+                        let .Some(el) = eit.next()? else { break }
+                        match el {
+                            .DenseNode(dn) => {
+                                dense_count += 1u64
+                                let tit: DenseRawTagIter = dn.raw_tags()
+                                loop {
+                                    let .Some((ks, vs)) = tit.next()? else { break }
+                                    let _ = st.get_utf8_bytes(ks.to_u64())?
+                                    let _ = st.get_utf8_bytes(vs.to_u64())?
+                                    tag_count += 1u64
+                                }
+                            }
+                            .Node(nd) => {
+                                node_count += 1u64
+                                let tit: RawTagIter = nd.raw_tags()
+                                loop {
+                                    let .Some((ks, vs)) = tit.next()? else { break }
+                                    let _ = st.get_utf8_bytes(ks.to_u64())?
+                                    let _ = st.get_utf8_bytes(vs.to_u64())?
+                                    tag_count += 1u64
+                                }
+                            }
+                            .Way(wy) => {
+                                way_count += 1u64
+                                let rfit: WayRefIter = wy.refs()
+                                loop {
+                                    let .Some(_) = rfit.next()? else { break }
+                                    ref_count += 1u64
+                                }
+                                let tit: RawTagIter = wy.raw_tags()
+                                loop {
+                                    let .Some((ks, vs)) = tit.next()? else { break }
+                                    let _ = st.get_utf8_bytes(ks.to_u64())?
+                                    let _ = st.get_utf8_bytes(vs.to_u64())?
+                                    tag_count += 1u64
+                                }
+                            }
+                            .Relation(rl) => {
+                                rel_count += 1u64
+                                let mit: RelationMemberIter = rl.members()
+                                loop {
+                                    let .Some(mem) = mit.next()? else { break }
+                                    let _ = st.get_utf8_bytes_i32(mem.role_sid)?
+                                    mem_count += 1u64
+                                }
+                                let tit: RawTagIter = rl.raw_tags()
+                                loop {
+                                    let .Some((ks, vs)) = tit.next()? else { break }
+                                    let _ = st.get_utf8_bytes(ks.to_u64())?
+                                    let _ = st.get_utf8_bytes(vs.to_u64())?
+                                    tag_count += 1u64
+                                }
+                            }
+                            .ChangeSet(_) => {
+                                cs_count += 1u64
+                            }
+                        }
+                    }
+                    data_blocks += 1u64
+                }
+                .Unknown => {}
+            }
+        }
+
+        assert headers == 1u64 && data_blocks == 2u64
+        assert dense_count == 12u64 && node_count == 1u64 && way_count == 1u64 && rel_count == 1u64 && cs_count == 1u64
+        // 4*2 + 4*1 (dense) + 1 (node) + 2 (way) + 2 (rel) = 17 tags
+        assert tag_count == 17u64
+        assert ref_count == 4u64
+        assert mem_count == 3u64
+        m += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strict @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_scan_raw_file(data: [u8]) -> u64 fails { OsmError } {
+    let lim: OsmLimits = OsmLimits.default()
+    let offs: [u32; 256] = [0u32; 256]
+    let lens: [u32; 256] = [0u32; 256]
+    let acc: u64 = 0xcbf2_9ce4_8422_2325u64
+    let blobs: BlobIter = BlobIter.with_limits(data, lim)
+
+    loop {
+        let .Some(blob) = blobs.next()? else { break }
+        match blob.header.kind {
+            .OsmHeader => {
+                let raw: [u8] = blob_raw_slice(blob, lim)?
+                let hv: HeaderBlockView = HeaderBlockView.parse(raw)?
+                if hv.bbox is .Some(bb) {
+                    acc = (acc ^ bb.left.to_u64() ^ bb.right.to_u64()) * 0x0100_0000_01b3u64
+                }
+                let fit: HeaderFeatureIter = hv.required_features()
+                loop {
+                    let .Some(f) = fit.next()? else { break }
+                    acc = (acc ^ f.len()) * 0x0100_0000_01b3u64
+                }
+            }
+            .OsmData => {
+                let raw: [u8] = blob_raw_slice(blob, lim)?
+                let bv: PrimitiveBlockView = PrimitiveBlockView.parse(raw, lim)?
+                let st_n: u64 = index_string_table_utf8_into(bv.stringtable_raw, mut offs, mut lens, lim)?
+                let st: StringTableIndex = StringTableIndex.from_slices(bv.stringtable_raw, offs, lens, st_n)
+
+                let groups: PrimitiveGroupIter = bv.groups()
+                loop {
+                    let .Some(g) = groups.next()? else { break }
+                    let dit: DenseNodeIter = g.dense_nodes()?
+                    loop {
+                        let .Some(dn) = dit.next()? else { break }
+                        acc = (acc ^ dn.id.to_u64() ^ dn.nano_lat(bv)?.to_u64() ^ dn.nano_lon(bv)?.to_u64()) * 0x0100_0000_01b3u64
+                        let tit: DenseRawTagIter = dn.raw_tags()
+                        loop {
+                            let .Some((ks, vs)) = tit.next()? else { break }
+                            let kb: [u8] = st.get_bytes(ks.to_u64())?
+                            let vb: [u8] = st.get_bytes(vs.to_u64())?
+                            acc = (acc ^ kb.len() ^ vb.len()) * 0x0100_0000_01b3u64
+                        }
+                    }
+                    let wit: GroupWayIter = g.ways()
+                    loop {
+                        let .Some(wy) = wit.next()? else { break }
+                        acc = (acc ^ wy.id.to_u64()) * 0x0100_0000_01b3u64
+                        let rfit: WayRefIter = wy.refs()
+                        loop {
+                            let .Some(rf) = rfit.next()? else { break }
+                            acc = (acc ^ rf.to_u64()) * 0x0100_0000_01b3u64
+                        }
+                        let locit: WayNodeLocationIter = wy.node_locations(bv)
+                        loop {
+                            let .Some(loc) = locit.next()? else { break }
+                            acc = (acc ^ loc.nano_lat.to_u64() ^ loc.nano_lon.to_u64()) * 0x0100_0000_01b3u64
+                        }
+                    }
+                    let rit: GroupRelationIter = g.relations()
+                    loop {
+                        let .Some(rl) = rit.next()? else { break }
+                        acc = (acc ^ rl.id.to_u64()) * 0x0100_0000_01b3u64
+                        let mit: RelationMemberIter = rl.members()
+                        loop {
+                            let .Some(mem) = mit.next()? else { break }
+                            let rb: [u8] = st.get_bytes_i32(mem.role_sid)?
+                            acc = (acc ^ mem.member_id.to_u64() ^ rb.len()) * 0x0100_0000_01b3u64
+                        }
+                    }
+                }
+            }
+            .Unknown => {}
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_whole_file_raw_element_iter(data: [u8]) -> u64 fails { OsmError } {
+    let it: OsmRawElementIter = OsmRawElementIter.new(data, OsmLimits.default())
+    let count: u64 = 0u64
+    loop {
+        let .Some(el) = it.next()? else { break }
+        match el {
+            .DenseNode(_) | .Node(_) | .Way(_) | .Relation(_) | .ChangeSet(_) => {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_scan_zlib_file_with_scratch(data: [u8], mut scratch: [u8]) -> u64 fails { OsmError } {
+    let lim: OsmLimits = OsmLimits.default()
+    let offs: [u32; 256] = [0u32; 256]
+    let lens: [u32; 256] = [0u32; 256]
+    let total_elems: u64 = 0u64
+    let blobs: BlobIter = BlobIter.with_limits(data, lim)
+
+    loop {
+        let .Some(blob) = blobs.next()? else { break }
+        let n: u64 = decode_blob_into(blob, mut scratch, lim)?
+        let payload: [u8] = scratch[0u64..n]
+        match blob.header.kind {
+            .OsmHeader => {
+                let _ = HeaderBlockView.parse(payload)?
+            }
+            .OsmData => {
+                let bv: PrimitiveBlockView = PrimitiveBlockView.parse(payload, lim)?
+                let st_n: u64 = index_string_table_utf8_into(bv.stringtable_raw, mut offs, mut lens, lim)?
+                let st: StringTableIndex = StringTableIndex.from_slices(bv.stringtable_raw, offs, lens, st_n)
+                let eit: PrimitiveBlockElementIter = bv.elements(lim)
+                loop {
+                    let .Some(el) = eit.next()? else { break }
+                    match el {
+                        .DenseNode(dn) => {
+                            let tit: DenseRawTagIter = dn.raw_tags()
+                            loop {
+                                let .Some((ks, vs)) = tit.next()? else { break }
+                                let _ = st.get_bytes(ks.to_u64())?
+                                let _ = st.get_bytes(vs.to_u64())?
+                            }
+                        }
+                        _ => {}
+                    }
+                    total_elems += 1u64
+                }
+            }
+            .Unknown => {}
+        }
+    }
+    total_elems
+}
+
+test "budget_zero_alloc_blob_dense_way_relation_raw_and_zlib" {
+    let raw_pbf: Vec<u8> = build_sample_pbf(.Raw)?
+    let h_raw: u64 = zero_alloc_scan_raw_file(raw_pbf.view_of())?
+    assert h_raw != 0u64
+    assert zero_alloc_whole_file_raw_element_iter(raw_pbf.view_of())? == 16u64
+
+    let zlib_pbf: Vec<u8> = build_sample_pbf(.Zlib)?
+    let scratch: [u8; 4096] = [0u8; 4096]
+    assert zero_alloc_scan_zlib_file_with_scratch(zlib_pbf.view_of(), mut scratch)? == 16u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. std.Tape Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "property_dense_nodes_way_relation_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tag_keys: [str; 5] = ["highway", "name", "amenity", "building", "surface"]
+    let tag_vals: [str; 6] = ["yes", "residential", "cafe", "asphalt", "Main St", ""]
+    let roles: [str; 4] = ["", "outer", "inner", "stop"]
+
+    for trial in 0u64..15u64 {
+        let mode: CompressionMode = if (trial & 1u64) == 0u64 { .Raw } else { .Zlib }
+        let w: OsmPbfWriter = OsmPbfWriter.new(mode)
+        w.write_header(HeaderBlockInput.default())?
+
+        let b: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+        let n_nodes: u64 = 1u64 + t.pick(20u64)
+        let exp_ids: Vec<i64> = Vec.new()
+        let exp_lats: Vec<i64> = Vec.new()
+        let exp_lons: Vec<i64> = Vec.new()
+        let exp_tag_counts: Vec<u64> = Vec.new()
+        let dns: Vec<DenseNodeInput> = Vec.new()
+
+        let cur_id: i64 = 1000i64
+        let i: u64 = 0u64
+        while i < n_nodes {
+            let delta: i64 = t.pick(401u64).to_i64() - 100i64
+            cur_id += delta
+            let lat: i64 = t.pick(1_800_000_000u64).to_i64() - 900_000_000i64
+            let lon: i64 = t.pick(3_600_000_000u64).to_i64() - 1_800_000_000i64
+            let nt: u64 = t.pick(4u64)
+            let tags: Vec<TagInput> = Vec.new()
+            let j: u64 = 0u64
+            while j < nt {
+                tags.push(TagInput.new(tag_keys[t.pick(5u64)], tag_vals[t.pick(6u64)]))
+                j += 1u64
+            }
+            exp_ids.push(cur_id)
+            exp_lats.push(lat)
+            exp_lons.push(lon)
+            exp_tag_counts.push(nt)
+            dns.push(DenseNodeInput { id: cur_id, raw_lat: lat, raw_lon: lon, tags: move tags, info: .None })
+            i += 1u64
+        }
+        b.add_dense_nodes(dns.view_of())?
+
+        let n_refs: u64 = 2u64 + t.pick(8u64)
+        let exp_refs: Vec<i64> = Vec.new()
+        let way_refs: Vec<i64> = Vec.new()
+        let r: u64 = 0u64
+        while r < n_refs {
+            let rf: i64 = exp_ids[t.pick(n_nodes)]
+            exp_refs.push(rf)
+            way_refs.push(rf)
+            r += 1u64
+        }
+        let ways: Vec<WayInput> = Vec.new()
+        ways.push(WayInput {
+            id: 500_000i64 + trial.to_i64(),
+            tags: Vec.new(),
+            refs: move way_refs,
+            raw_lats: Vec.new(),
+            raw_lons: Vec.new(),
+            info: .None,
+        })
+        b.add_ways(ways.view_of())?
+
+        let n_mems: u64 = 1u64 + t.pick(5u64)
+        let mems: Vec<RelationMemberInput> = Vec.new()
+        let exp_mids: Vec<i64> = Vec.new()
+        let m: u64 = 0u64
+        while m < n_mems {
+            let mid: i64 = 100i64 + t.pick(10_000u64).to_i64()
+            let mt: MemberType = match t.pick(3u64) {
+                0u64 => .Node,
+                1u64 => .Way,
+                _ => .Relation,
+            }
+            exp_mids.push(mid)
+            mems.push(RelationMemberInput.new(roles[t.pick(4u64)], mid, mt))
+            m += 1u64
+        }
+        let rels: Vec<RelationInput> = Vec.new()
+        rels.push(RelationInput { id: 900_000i64 + trial.to_i64(), tags: Vec.new(), members: move mems, info: .None })
+        b.add_relations(rels.view_of())?
+
+        w.write_primitive_block(b)?
+        let pbf: Vec<u8> = w.finish()?
+
+        let reader: OsmReader = OsmReader.from_bytes(pbf.view_of(), OsmLimits.default())
+        assert reader.next_block()? == .Some(.OsmHeader)
+        assert reader.next_block()? == .Some(.OsmData)
+        let bv: PrimitiveBlockView = reader.primitive_block_view()?
+        let ost: OwnedStringTable = OwnedStringTable.parse(bv.stringtable_raw, OsmLimits.default())?
+        let st: StringTableIndex = ost.as_index()
+        let eit: PrimitiveBlockElementIter = bv.elements(OsmLimits.default())
+
+        let ni: u64 = 0u64
+        while ni < n_nodes {
+            let .Some(.DenseNode(dn)) = eit.next()? else { assert false; return }
+            assert dn.id == exp_ids[ni]
+            assert dn.raw_lat == exp_lats[ni]
+            assert dn.raw_lon == exp_lons[ni]
+            let tit: DenseRawTagIter = dn.raw_tags()
+            let tc: u64 = 0u64
+            loop {
+                let .Some((ks, vs)) = tit.next()? else { break }
+                let _ = st.get_utf8_bytes(ks.to_u64())?
+                let _ = st.get_utf8_bytes(vs.to_u64())?
+                tc += 1u64
+            }
+            assert tc == exp_tag_counts[ni]
+            ni += 1u64
+        }
+
+        let .Some(.Way(wy)) = eit.next()? else { assert false; return }
+        let rfit: WayRefIter = wy.refs()
+        let ri: u64 = 0u64
+        while ri < n_refs {
+            assert rfit.next()? == .Some(exp_refs[ri])
+            ri += 1u64
+        }
+        assert rfit.next()? is .None
+
+        let .Some(.Relation(rl)) = eit.next()? else { assert false; return }
+        let mit: RelationMemberIter = rl.members()
+        let mi: u64 = 0u64
+        while mi < n_mems {
+            let .Some(mem) = mit.next()? else { assert false; return }
+            assert mem.member_id == exp_mids[mi]
+            let _ = st.get_utf8_bytes_i32(mem.role_sid)?
+            mi += 1u64
+        }
+        assert mit.next()? is .None
+        assert eit.next()? is .None
+        assert reader.next_block()? is .None
+    }
+}
+
+test "property_zlib_roundtrip_arbitrary_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let scratch: [u8; 512] = [0u8; 512]
+    for _ in 0u64..20u64 {
+        let len: u64 = t.pick(256u64)
+        let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let alphabet: u64 = if t.pick(2u64) == 0u64 { 6u64 } else { 256u64 }
+        let i: u64 = 0u64
+        while i < len {
+            src.push_byte(t.pick(alphabet).to_u8())
+            i += 1u64
+        }
+        let comp: Vec<u8> = zlib_compress(src.view_of())
+        let n: u64 = zlib_decompress_into_slice(comp.view_of(), mut scratch, 512u64)?
+        assert n == len
+        assert std.bytes.eq(scratch[0u64..n], src.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Trap Fuzz Tests (Arbitrary & Mutated PBF Bytes)
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_try_zlib(buf: [u8]) -> u64 fails { OsmError } {
+    let scratch: [u8; 1024] = [0u8; 1024]
+    zlib_decompress_into_slice(buf, mut scratch, 1024u64)?
+}
+
+priv fn fuzz_try_header(buf: [u8]) -> u64 fails { OsmError } {
+    let hv: HeaderBlockView = HeaderBlockView.parse(buf)?
+    hv.required_features_count + hv.optional_features_count
+}
+
+priv fn fuzz_try_primitive(buf: [u8]) -> u64 fails { OsmError } {
+    let lim: OsmLimits = OsmLimits.strict()
+    let offs: [u32; 64] = [0u32; 64]
+    let lens: [u32; 64] = [0u32; 64]
+    let bv: PrimitiveBlockView = PrimitiveBlockView.parse(buf, lim)?
+    let st_n: u64 = index_string_table_into(bv.stringtable_raw, mut offs, mut lens, lim)?
+    let st: StringTableIndex = StringTableIndex.from_slices(bv.stringtable_raw, offs, lens, st_n)
+    let eit: PrimitiveBlockElementIter = bv.elements(lim)
+    let cnt: u64 = 0u64
+    loop {
+        let .Some(el) = eit.next()? else { break }
+        match el {
+            .DenseNode(dn) => {
+                let tit: DenseRawTagIter = dn.raw_tags()
+                loop {
+                    let .Some((k, v)) = tit.next()? else { break }
+                    let _ = st.get_bytes(k.to_u64())?
+                    let _ = st.get_bytes(v.to_u64())?
+                }
+            }
+            .Way(wy) => {
+                let rfit: WayRefIter = wy.refs()
+                loop {
+                    let .Some(_) = rfit.next()? else { break }
+                }
+            }
+            .Relation(rl) => {
+                let mit: RelationMemberIter = rl.members()
+                loop {
+                    let .Some(_) = mit.next()? else { break }
+                }
+            }
+            _ => {}
+        }
+        cnt += 1u64
+    }
+    cnt
+}
+
+priv fn fuzz_try_file(buf: [u8]) -> u64 fails { OsmError } {
+    let lim: OsmLimits = OsmLimits.strict()
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let it: BlobIter = BlobIter.with_limits(buf, lim)
+    let cnt: u64 = 0u64
+    loop {
+        let .Some(blob) = it.next()? else { break }
+        let n: u64 = decode_blob_into(blob, mut scratch, lim)?
+        if blob.header.kind == .OsmHeader {
+            let _ = HeaderBlockView.parse(scratch[0u64..n])?
+        } else if blob.header.kind == .OsmData {
+            let bv: PrimitiveBlockView = PrimitiveBlockView.parse(scratch[0u64..n], lim)?
+            let eit: PrimitiveBlockElementIter = bv.elements(lim)
+            loop {
+                let .Some(_) = eit.next()? else { break }
+                cnt += 1u64
+            }
+        }
+    }
+    cnt
+}
+
+priv fn exercise_untrusted_bytes(buf: [u8]) {
+    let _ = try fuzz_try_zlib(buf)
+    let _ = try fuzz_try_header(buf)
+    let _ = try fuzz_try_primitive(buf)
+    let _ = try fuzz_try_file(buf)
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ran: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let len: u64 = t.pick(129u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push_byte(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        exercise_untrusted_bytes(buf.view_of())
+        ran += 1u64
+    }
+    assert ran == 40u64
+}
+
+test "fuzz_mutated_and_truncated_valid_pbf_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw_pbf: Vec<u8> = build_sample_pbf(.Raw)?
+    let zlib_pbf: Vec<u8> = build_sample_pbf(.Zlib)?
+
+    // Truncation prefixes on both Raw and Zlib
+    let tr: u64 = 0u64
+    while tr < 25u64 {
+        let cut1: u64 = t.pick(raw_pbf.len())
+        exercise_untrusted_bytes(raw_pbf.view_of()[0u64..cut1])
+        let cut2: u64 = t.pick(zlib_pbf.len())
+        exercise_untrusted_bytes(zlib_pbf.view_of()[0u64..cut2])
+        tr += 1u64
+    }
+
+    // Random single-byte & multi-byte bit-flip mutations
+    for _ in 0u64..30u64 {
+        let m1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_pbf.len())
+        m1.push_bytes(raw_pbf.view_of())
+        let pos1: u64 = t.pick(m1.len())
+        let mask1: u8 = (1u8 << t.pick(8u64).to_u8())
+        m1.set(pos1, m1.byte(pos1) ^ mask1)
+        exercise_untrusted_bytes(m1.view_of())
+
+        let m2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(zlib_pbf.len())
+        m2.push_bytes(zlib_pbf.view_of())
+        let pos2: u64 = t.pick(m2.len())
+        let mask2: u8 = (1u8 << t.pick(8u64).to_u8())
+        m2.set(pos2, m2.byte(pos2) ^ mask2)
+        exercise_untrusted_bytes(m2.view_of())
+    }
+}
+
+test "writer_validation_guards_and_error_paths" {
+    // Finishing or writing PrimitiveBlock before header -> InvalidWriterInput
+    let w1: OsmPbfWriter = OsmPbfWriter.new(.Raw)
+    let b0: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let e1: bool = try {
+        w1.write_primitive_block(b0)?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e1
+
+    let e2: bool = try {
+        let _ = w1.finish()?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e2
+
+    // Writing header twice -> InvalidWriterInput
+    let w2: OsmPbfWriter = OsmPbfWriter.new(.Raw)
+    w2.write_header(HeaderBlockInput.default())?
+    let e3: bool = try {
+        w2.write_header(HeaderBlockInput.default())?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e3
+
+    // Partial DenseInfo (one node has info, another does not) -> InvalidWriterInput
+    let b1: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let dns: Vec<DenseNodeInput> = Vec.new()
+    dns.push(DenseNodeInput { id: 1i64, raw_lat: 0i64, raw_lon: 0i64, tags: Vec.new(), info: .Some(InfoInput.new(1i32, 1i64, 1i64, 1i32, "u")) })
+    dns.push(DenseNodeInput { id: 2i64, raw_lat: 0i64, raw_lon: 0i64, tags: Vec.new(), info: .None })
+    let e4: bool = try {
+        b1.add_dense_nodes(dns.view_of())?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e4
+
+    // Empty tag key in DenseNodes (reserved 0 delimiter) -> InvalidWriterInput
+    let b2: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let bad_tags: Vec<TagInput> = Vec.new()
+    bad_tags.push(TagInput.new("", "val"))
+    let dns2: Vec<DenseNodeInput> = Vec.new()
+    dns2.push(DenseNodeInput { id: 1i64, raw_lat: 0i64, raw_lon: 0i64, tags: move bad_tags, info: .None })
+    let e5: bool = try {
+        b2.add_dense_nodes(dns2.view_of())?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e5
+
+    // Non-positive granularity -> InvalidWriterInput
+    let b3: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    b3.granularity = 0i32
+    let e6: bool = try {
+        let _ = b3.encode()?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e6
+
+    // Mismatched LocationsOnWays lengths -> InvalidWriterInput
+    let b4: PrimitiveBlockBuilder = PrimitiveBlockBuilder.new()
+    let refs: Vec<i64> = Vec.new()
+    refs.push(1i64)
+    refs.push(2i64)
+    let lats: Vec<i64> = Vec.new()
+    lats.push(10i64)
+    let lons: Vec<i64> = Vec.new()
+    lons.push(20i64)
+    let ws: Vec<WayInput> = Vec.new()
+    ws.push(WayInput { id: 1i64, tags: Vec.new(), refs: move refs, raw_lats: move lats, raw_lons: move lons, info: .None })
+    let e7: bool = try {
+        b4.add_ways(ws.view_of())?
+        false
+    } catch {
+        OsmError.InvalidWriterInput => true,
+        _ => ?,
+    }
+    assert e7
+}
+
+test "primitive_block_skips_unknown_fields_cleanly" {
+    // Unknown fields (field 99 varint, 100 fixed64, 101 bytes, 102 fixed32) inside PrimitiveBlock
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let st: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_str(mut st, 1u32, "")
+    proto_write_bytes(mut pb, 1u32, st.view_of())
+    proto_write_uint64(mut pb, 99u32, 12345u64)
+    proto_write_tag(mut pb, 100u32, WIRE_FIXED64)
+    pb.push_u64_le(0x1122_3344_5566_7788u64)
+    proto_write_bytes(mut pb, 101u32, [0xDEu8, 0xADu8])
+    proto_write_tag(mut pb, 102u32, WIRE_FIXED32)
+    pb.push_u32_le(0xCAFE_BABEu32)
+
+    let pv: PrimitiveBlockView = PrimitiveBlockView.parse(pb.view_of(), OsmLimits.default())?
+    assert pv.granularity == 100i32 && pv.date_granularity == 1000i32 && pv.group_count == 0u64
+}

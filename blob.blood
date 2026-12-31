@@ -1,0 +1,467 @@
+/// OpenStreetMap PBF `fileformat.proto` framing layer (`BlobHeader`, `Blob`,
+/// zero-allocation `BlobIter`, direct zero-copy `Raw` access, and reusable-scratch
+/// `decode_blob_into` for both `Raw` and RFC 1950 `Zlib` blobs).
+namespace osmpbf
+
+/// High-level `BlobHeader.type` classification.
+@derive(Copy, Eq, Show)
+pub enum BlobKind {
+    OsmHeader
+    OsmData
+    Unknown
+}
+
+/// Compression payload present in a `fileformat.Blob`.
+@derive(Copy, Eq, Show)
+pub enum BlobCompression {
+    Empty
+    Raw
+    Zlib
+    Lzma
+    Bzip2Obsolete
+    Lz4
+    Zstd
+}
+
+/// Zero-copy view of a parsed `fileformat.BlobHeader`.
+@derive(Copy, Eq)
+pub struct BlobHeaderView {
+    pub kind: BlobKind
+    pub type_bytes: [u8]
+    pub index_data: [u8]
+    pub has_index_data: bool
+    pub data_size: u64
+}
+
+/// Zero-copy view of a framed OpenStreetMap PBF fileblock (`BlobHeader` + `Blob`).
+@derive(Copy, Eq)
+pub struct BlobView {
+    /// Byte offset of the 4-byte `BlobHeader` length prefix from the start of the input slice.
+    pub offset: u64
+    /// Parsed `BlobHeader` metadata.
+    pub header: BlobHeaderView
+    /// Which data field is set inside `fileformat.Blob`.
+    pub compression: BlobCompression
+    /// Zero-copy slice of the payload field (`raw`, `zlib_data`, `lzma_data`, `lz4_data`, `zstd_data`).
+    pub payload: [u8]
+    /// Declared uncompressed byte length (`Blob.raw_size`), if present.
+    pub raw_size: Option<u64>
+    /// Raw serialized `fileformat.Blob` protobuf bytes.
+    pub blob_bytes: [u8]
+}
+
+/// Classify a UTF-8 blob type byte slice into `BlobKind`.
+@inline
+pub fn classify_blob_kind(type_bytes: [u8]) -> BlobKind {
+    if bytes_eq_str(type_bytes, "OSMData") {
+        return .OsmData
+    }
+    if bytes_eq_str(type_bytes, "OSMHeader") {
+        return .OsmHeader
+    }
+    .Unknown
+}
+
+/// Parse a `fileformat.BlobHeader` message zero-copy.
+pub fn parse_blob_header_view(raw: [u8], limits: OsmLimits) -> BlobHeaderView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let has_type: bool = false
+    let type_bytes: [u8] = []
+    let has_index_data: bool = false
+    let index_data: [u8] = []
+    let has_datasize: bool = false
+    let data_size: u64 = 0u64
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_utf8_span()?
+                type_bytes = raw[s..e]
+                has_type = true
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                index_data = raw[s..e]
+                has_index_data = true
+            }
+            3u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                let ds: i32 = r.read_varint_i32()?
+                if ds < 0i32 {
+                    fail .InvalidBlobHeader
+                }
+                data_size = ds.to_u64()
+                has_datasize = true
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_type {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    if !has_datasize {
+        fail .MissingRequiredField { field_id: 3u32 }
+    }
+    if data_size > limits.max_blob_compressed_bytes {
+        fail .BlobTooBig { size: data_size }
+    }
+
+    BlobHeaderView {
+        kind: classify_blob_kind(type_bytes),
+        type_bytes,
+        index_data,
+        has_index_data,
+        data_size,
+    }
+}
+
+/// Parse a `fileformat.Blob` message zero-copy and wrap with its header and offset.
+pub fn parse_blob_view(
+    offset: u64,
+    move header: BlobHeaderView,
+    blob_bytes: [u8],
+    limits: OsmLimits,
+) -> BlobView from { header, blob_bytes } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(blob_bytes)
+    let compression: BlobCompression = .Empty
+    let payload: [u8] = []
+    let raw_size: Option<u64> = .None
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Raw
+            }
+            2u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                let rs: i32 = r.read_varint_i32()?
+                if rs < 0i32 {
+                    fail .InvalidProtobuf
+                }
+                let rs_u64: u64 = rs.to_u64()
+                if rs_u64 > limits.max_blob_uncompressed_bytes {
+                    fail .LimitExceeded { limit: limits.max_blob_uncompressed_bytes, actual: rs_u64 }
+                }
+                raw_size = .Some(rs_u64)
+            }
+            3u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Zlib
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Lzma
+            }
+            5u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Bzip2Obsolete
+            }
+            6u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Lz4
+            }
+            7u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                payload = blob_bytes[s..e]
+                compression = .Zstd
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    BlobView {
+        offset,
+        header,
+        compression,
+        payload,
+        raw_size,
+        blob_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `BlobIter` over `[u8]`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over framed fileblocks (`[4-byte BE len][BlobHeader][Blob]`)
+/// in an OpenStreetMap `.osm.pbf` byte slice.
+@derive(Copy, Eq)
+pub struct BlobIter {
+    pub data: [u8]
+    pub pos: u64
+    pub limits: OsmLimits
+}
+
+pub fn BlobIter.new(data: [u8]) -> BlobIter from { data } {
+    BlobIter { data, pos: 0u64, limits: OsmLimits.default() }
+}
+
+pub fn BlobIter.with_limits(data: [u8], limits: OsmLimits) -> BlobIter from { data } {
+    BlobIter { data, pos: 0u64, limits }
+}
+
+@inline(always)
+pub fn BlobIter.position(it: BlobIter) -> u64 {
+    it.pos
+}
+
+@inline(always)
+pub fn BlobIter.is_eof(it: BlobIter) -> bool {
+    it.pos >= it.data.len()
+}
+
+/// Parse one framed blob starting at `offset`, returning `(BlobView, next_offset)`.
+pub fn parse_blob_at_offset(
+    data: [u8],
+    offset: u64,
+    limits: OsmLimits,
+) -> (BlobView, u64) from { data } fails { OsmError } {
+    let total: u64 = data.len()
+    if offset >= total {
+        fail .Truncated { needed: 4u64, available: 0u64 }
+    }
+    let rem: u64 = total - offset
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let header_len: u64 = std.bytes.load_u32_be(data, offset).to_u64()
+    if header_len == 0u64 {
+        fail .InvalidBlobHeader
+    }
+    if header_len > limits.max_blob_header_bytes {
+        fail .HeaderTooBig { size: header_len }
+    }
+    let header_start: u64 = offset + 4u64
+    let after_header_rem: u64 = total - header_start
+    if header_len > after_header_rem {
+        fail .Truncated { needed: header_len, available: after_header_rem }
+    }
+    let header_end: u64 = header_start + header_len
+    let header: BlobHeaderView = parse_blob_header_view(data[header_start..header_end], limits)?
+
+    let after_blob_rem: u64 = total - header_end
+    if header.data_size > after_blob_rem {
+        fail .Truncated { needed: header.data_size, available: after_blob_rem }
+    }
+    let blob_end: u64 = header_end + header.data_size
+    let blob: BlobView = parse_blob_view(offset, move header, data[header_end..blob_end], limits)?
+    (blob, blob_end)
+}
+
+/// Read the next `BlobView` from the stream, or `.None` cleanly at EOF.
+///
+/// Enforces the strict OpenStreetMap PBF spec limits:
+/// - `BlobHeader` length `<= limits.max_blob_header_bytes` (64 KiB default)
+/// - `BlobHeader.datasize <= limits.max_blob_compressed_bytes` (32 MiB default)
+pub fn BlobIter.next(mut it: BlobIter) -> Option<BlobView> from { it } fails { OsmError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let (blob, next_pos): (BlobView, u64) = parse_blob_at_offset(it.data, it.pos, it.limits)?
+    it.pos = next_pos
+    .Some(blob)
+}
+
+/// Read only the next `(BlobHeaderView, offset)` and skip over the `Blob` payload without
+/// parsing the `Blob` message — ideal for fast random-access indexing.
+pub fn BlobIter.next_header_skip_blob(mut it: BlobIter) -> Option<(BlobHeaderView, u64)> from { it } fails { OsmError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let rem: u64 = total - it.pos
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let start_offset: u64 = it.pos
+    let header_len: u64 = std.bytes.load_u32_be(it.data, it.pos).to_u64()
+    if header_len == 0u64 {
+        fail .InvalidBlobHeader
+    }
+    if header_len > it.limits.max_blob_header_bytes {
+        fail .HeaderTooBig { size: header_len }
+    }
+    let header_start: u64 = start_offset + 4u64
+    let after_header_rem: u64 = total - header_start
+    if header_len > after_header_rem {
+        fail .Truncated { needed: header_len, available: after_header_rem }
+    }
+    let header_end: u64 = header_start + header_len
+    let header: BlobHeaderView = parse_blob_header_view(it.data[header_start..header_end], it.limits)?
+
+    let after_blob_rem: u64 = total - header_end
+    if header.data_size > after_blob_rem {
+        fail .Truncated { needed: header.data_size, available: after_blob_rem }
+    }
+    it.pos = header_end + header.data_size
+    .Some((header, start_offset))
+}
+
+/// Read a single `BlobView` at an explicit byte offset (for random-access seeks).
+pub fn read_blob_at(data: [u8], offset: u64, limits: OsmLimits) -> BlobView from { data } fails { OsmError } {
+    let (blob, _next): (BlobView, u64) = parse_blob_at_offset(data, offset, limits)?
+    blob
+}
+
+// ---------------------------------------------------------------------------
+// Blob Payload Decoding (Zero-Copy `Raw` & Reusable-Scratch `Zlib`)
+// ---------------------------------------------------------------------------
+
+/// Return the direct zero-copy uncompressed slice of a `BlobCompression.Raw` blob.
+///
+/// Validates `limits.max_blob_uncompressed_bytes` and `Blob.raw_size` (if present).
+/// Fails with `.UnsupportedCompression` or `.EmptyBlob` if the blob is not `Raw`.
+pub fn blob_raw_slice(blob: BlobView, limits: OsmLimits) -> [u8] from { blob } fails { OsmError } {
+    match blob.compression {
+        .Raw => {
+            let n: u64 = blob.payload.len()
+            if n > limits.max_blob_uncompressed_bytes {
+                fail .LimitExceeded { limit: limits.max_blob_uncompressed_bytes, actual: n }
+            }
+            if blob.raw_size is .Some(expected) {
+                if expected != n {
+                    fail .RawSizeMismatch { expected, actual: n }
+                }
+            }
+            blob.payload
+        }
+        .Zlib => fail .UnsupportedCompression { kind: 3u8 },
+        .Lzma => fail .UnsupportedCompression { kind: 4u8 },
+        .Bzip2Obsolete => fail .UnsupportedCompression { kind: 5u8 },
+        .Lz4 => fail .UnsupportedCompression { kind: 6u8 },
+        .Zstd => fail .UnsupportedCompression { kind: 7u8 },
+        .Empty => fail .EmptyBlob,
+    }
+}
+
+/// Zero-allocation blob decoder writing uncompressed payload bytes into caller-owned
+/// reusable `scratch: [u8]` and returning the exact number of bytes written.
+///
+/// Handles both `BlobCompression.Raw` (copy into `scratch`) and `BlobCompression.Zlib`
+/// (pure-Blood RFC 1950/1951 inflate + Adler-32 into `scratch`). Use `blob_raw_slice`
+/// when you want zero-copy direct borrowing on `Raw` blobs without copying into `scratch`.
+pub fn decode_blob_into(
+    blob: BlobView,
+    mut scratch: [u8],
+    limits: OsmLimits,
+) -> u64 fails { OsmError } {
+    match blob.compression {
+        .Raw => {
+            let raw: [u8] = blob_raw_slice(blob, limits)?
+            let n: u64 = raw.len()
+            if n > scratch.len() {
+                fail .BufferTooSmall { needed: n, provided: scratch.len() }
+            }
+            let i: u64 = 0u64
+            while i < n {
+                scratch[i] = raw[i]
+                i += 1u64
+            }
+            n
+        }
+        .Zlib => {
+            let max_out: u64 = limits.max_blob_uncompressed_bytes
+            if blob.raw_size is .Some(expected) {
+                if expected > max_out {
+                    fail .LimitExceeded { limit: max_out, actual: expected }
+                }
+                if expected > scratch.len() {
+                    fail .BufferTooSmall { needed: expected, provided: scratch.len() }
+                }
+                let written: u64 = zlib_decompress_into_slice(blob.payload, mut scratch, expected)?
+                if written != expected {
+                    fail .RawSizeMismatch { expected, actual: written }
+                }
+                written
+            } else {
+                zlib_decompress_into_slice(blob.payload, mut scratch, max_out)?
+            }
+        }
+        .Lzma => fail .UnsupportedCompression { kind: 4u8 },
+        .Bzip2Obsolete => fail .UnsupportedCompression { kind: 5u8 },
+        .Lz4 => fail .UnsupportedCompression { kind: 6u8 },
+        .Zstd => fail .UnsupportedCompression { kind: 7u8 },
+        .Empty => fail .EmptyBlob,
+    }
+}
+
+/// Decode a `BlobView` (`Raw` or `Zlib`) into a reusable `std.bytes.Bytes` buffer (clears it first),
+/// returning the uncompressed byte length.
+pub fn decode_blob_into_bytes(
+    blob: BlobView,
+    mut scratch: std.bytes.Bytes,
+    limits: OsmLimits,
+) -> u64 fails { OsmError } {
+    scratch.clear()
+    match blob.compression {
+        .Raw => {
+            let raw: [u8] = blob_raw_slice(blob, limits)?
+            scratch.push_bytes(raw)
+            raw.len()
+        }
+        .Zlib => {
+            let max_out: u64 = limits.max_blob_uncompressed_bytes
+            if blob.raw_size is .Some(expected) {
+                if expected > max_out {
+                    fail .LimitExceeded { limit: max_out, actual: expected }
+                }
+                let written: u64 = zlib_decompress_into(blob.payload, mut scratch, expected)?
+                if written != expected {
+                    fail .RawSizeMismatch { expected, actual: written }
+                }
+                written
+            } else {
+                zlib_decompress_into(blob.payload, mut scratch, max_out)?
+            }
+        }
+        .Lzma => fail .UnsupportedCompression { kind: 4u8 },
+        .Bzip2Obsolete => fail .UnsupportedCompression { kind: 5u8 },
+        .Lz4 => fail .UnsupportedCompression { kind: 6u8 },
+        .Zstd => fail .UnsupportedCompression { kind: 7u8 },
+        .Empty => fail .EmptyBlob,
+    }
+}
+
+/// Decode a `BlobView` (`Raw` or `Zlib`) into a newly allocated `Vec<u8>`.
+pub fn decode_blob_vec(blob: BlobView, limits: OsmLimits) -> Vec<u8> fails { OsmError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = decode_blob_into_bytes(blob, mut out, limits)?
+    std.bytes.Bytes.into_vec(move out)
+}

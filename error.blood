@@ -1,0 +1,293 @@
+/// Zero-allocation error taxonomy (`OsmError`), anti-zip-bomb / DoS resource limits
+/// (`OsmLimits`), spec constants, checked integer arithmetic, zigzag codecs, and
+/// coordinate conversion helpers shared across all modules of `osmpbf`.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation views and
+/// `@budget(max_heap_allocs: 0)` hot paths never allocate on either success or error.
+namespace osmpbf
+
+/// Strict OpenStreetMap PBF spec maximum `BlobHeader` serialized size (64 KiB).
+pub const MAX_BLOB_HEADER_SIZE: u64 = 65_536u64
+
+/// Strict OpenStreetMap PBF spec maximum `Blob` size (32 MiB).
+pub const MAX_BLOB_DATA_SIZE: u64 = 33_554_432u64
+
+/// Default `PrimitiveBlock.granularity` in nanodegrees per `osmformat.proto`.
+pub const DEFAULT_GRANULARITY: i32 = 100i32
+
+/// Default `PrimitiveBlock.date_granularity` in milliseconds per `osmformat.proto`.
+pub const DEFAULT_DATE_GRANULARITY: i32 = 1000i32
+
+/// Conversion factor from nanodegrees to decimal degrees (`1e-9`).
+pub const NANODEGREE_SCALE: f64 = 1.0e-9f64
+
+/// All recoverable OpenStreetMap PBF framing, decompression, decoding, and writing errors.
+@derive(Copy, Eq, Show)
+pub enum OsmError {
+    /// Input buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed `u64`, `i64`, or `i32` bounds.
+    IntegerOverflow
+    /// `BlobHeader` length prefix exceeded `max_blob_header_bytes` (spec limit 64 KiB) or was zero.
+    HeaderTooBig { pub size: u64 }
+    /// `Blob` serialized or uncompressed size exceeded `max_blob_*_bytes` (spec limit 32 MiB).
+    BlobTooBig { pub size: u64 }
+    /// `BlobHeader` had an invalid length prefix, negative `datasize`, or invalid UTF-8 `type`.
+    InvalidBlobHeader
+    /// Malformed protobuf wire encoding (invalid wire type, overlong varint, or field overrun).
+    InvalidProtobuf
+    /// A required protobuf field was absent or out of its valid domain.
+    MissingRequiredField { pub field_id: u32 }
+    /// Unrecognized enum value (e.g., `Relation.MemberType` outside `0..=2`).
+    InvalidEnumValue { pub value: i32 }
+    /// `Blob` carried neither `raw` nor any recognized compressed data payload.
+    EmptyBlob
+    /// `Blob` used a compression field not decoded natively (`4=LZMA`, `5=bzip2`, `6=LZ4`, `7=ZSTD`).
+    UnsupportedCompression { pub kind: u8 }
+    /// Invalid RFC 1950 ZLIB 2-byte header (bad CM/CINFO, FCHECK mismatch, or FDICT set).
+    InvalidZlibHeader
+    /// Corrupted or truncated RFC 1951 DEFLATE bitstream.
+    InvalidDeflateStream
+    /// Trailing RFC 1950 big-endian Adler-32 checksum did not match inflated output.
+    Adler32Mismatch { pub expected: u32, pub actual: u32 }
+    /// `Blob.raw_size` did not match the actual uncompressed payload byte length.
+    RawSizeMismatch { pub expected: u64, pub actual: u64 }
+    /// Uncompressed bytes, string table entries, or elements per block exceeded `OsmLimits`.
+    LimitExceeded { pub limit: u64, pub actual: u64 }
+    /// String table lookup referenced a negative or out-of-bounds index.
+    StringTableIndexOutOfBounds { pub index: u64, pub len: u64 }
+    /// Invalid UTF-8 bytes in a string field or string table entry.
+    InvalidUtf8
+    /// Caller-provided scratch buffer was smaller than required.
+    BufferTooSmall { pub needed: u64, pub provided: u64 }
+    /// Requested `HeaderBlock` or `PrimitiveBlock` decode on a blob with a different `type`.
+    UnexpectedBlobType
+    /// `DenseNodes` parallel packed arrays had mismatched lengths or malformed `keys_vals`.
+    InvalidDenseNodes
+    /// `Way` had mismatched `keys`/`vals` or `lat`/`lon` parallel arrays.
+    InvalidWay
+    /// `Relation` had mismatched `keys`/`vals` or `roles_sid`/`memids`/`types` parallel arrays.
+    InvalidRelation
+    /// Writer received invalid input (e.g., mismatched tag/member lengths or oversized block).
+    InvalidWriterInput
+}
+
+/// Configurable anti-zip-bomb and DoS resource bounds enforced during framing,
+/// ZLIB decompression, string table indexing, and element iteration.
+@derive(Copy, Eq, Show)
+pub struct OsmLimits {
+    /// Maximum serialized `BlobHeader` byte length (spec default: 64 KiB).
+    pub max_blob_header_bytes: u64
+    /// Maximum serialized `Blob` byte length (`BlobHeader.datasize`, spec default: 32 MiB).
+    pub max_blob_compressed_bytes: u64
+    /// Maximum uncompressed `Blob` payload byte length (spec default: 32 MiB).
+    pub max_blob_uncompressed_bytes: u64
+    /// Maximum number of entries allowed in a single `PrimitiveBlock.stringtable`.
+    pub max_string_table_entries: u64
+    /// Maximum number of OSM elements allowed in a single `PrimitiveBlock`.
+    pub max_elements_per_block: u64
+}
+
+/// OpenStreetMap PBF specification defaults (`64 KiB` header, `32 MiB` blob).
+pub fn OsmLimits.default() -> OsmLimits {
+    OsmLimits {
+        max_blob_header_bytes: MAX_BLOB_HEADER_SIZE,
+        max_blob_compressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_blob_uncompressed_bytes: MAX_BLOB_DATA_SIZE,
+        max_string_table_entries: 1_048_576u64,
+        max_elements_per_block: 1_048_576u64,
+    }
+}
+
+/// Tight limits suitable for untrusted network or constrained embedded/WASM inputs.
+pub fn OsmLimits.strict() -> OsmLimits {
+    OsmLimits {
+        max_blob_header_bytes: 16_384u64,
+        max_blob_compressed_bytes: 4_194_304u64,
+        max_blob_uncompressed_bytes: 8_388_608u64,
+        max_string_table_entries: 65_536u64,
+        max_elements_per_block: 131_072u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { OsmError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { OsmError } {
+    if b > a {
+        fail .IntegerOverflow
+    }
+    a - b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { OsmError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+@inline(always)
+pub fn checked_add_i64(a: i64, b: i64) -> i64 fails { OsmError } {
+    if b > 0i64 && a > std.i64.MAX - b {
+        fail .IntegerOverflow
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_i64(a: i64, b: i64) -> i64 fails { OsmError } {
+    if a == 0i64 || b == 0i64 {
+        return 0i64
+    }
+    if a == -1i64 && b == std.i64.MIN {
+        fail .IntegerOverflow
+    }
+    if b == -1i64 && a == std.i64.MIN {
+        fail .IntegerOverflow
+    }
+    if a > 0i64 {
+        if b > 0i64 {
+            if a > std.i64.MAX / b {
+                fail .IntegerOverflow
+            }
+        } else {
+            if b < std.i64.MIN / a {
+                fail .IntegerOverflow
+            }
+        }
+    } else {
+        if b > 0i64 {
+            if a < std.i64.MIN / b {
+                fail .IntegerOverflow
+            }
+        } else {
+            if a < std.i64.MAX / b {
+                fail .IntegerOverflow
+            }
+        }
+    }
+    a * b
+}
+
+@inline(always)
+pub fn checked_add_i32(a: i32, b: i32) -> i32 fails { OsmError } {
+    let sum: i64 = a.to_i64() + b.to_i64()
+    if sum < std.i32.MIN.to_i64() || sum > std.i32.MAX.to_i64() {
+        fail .IntegerOverflow
+    }
+    sum.to_i32()
+}
+
+@inline(always)
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 fails { OsmError } {
+    if b < 0i64 && a > std.i64.MAX + b {
+        fail .IntegerOverflow
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        fail .IntegerOverflow
+    }
+    a - b
+}
+
+@inline(always)
+pub fn checked_sub_i32(a: i32, b: i32) -> i32 fails { OsmError } {
+    let diff: i64 = a.to_i64() - b.to_i64()
+    if diff < std.i32.MIN.to_i64() || diff > std.i32.MAX.to_i64() {
+        fail .IntegerOverflow
+    }
+    diff.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Zigzag Bit Codecs (Protobuf `sint32` / `sint64`)
+// ---------------------------------------------------------------------------
+
+/// Zigzag-encode a signed 64-bit integer (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`).
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1i64) ^ (v >> 63i64)).to_u64()
+}
+
+/// Zigzag-decode an unsigned 64-bit integer to `i64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_u64(u: u64) -> i64 {
+    let half: u64 = u >> 1u64
+    let sign: u64 = 0u64 - (u & 1u64)
+    (half ^ sign).to_i64()
+}
+
+/// Zigzag-encode a signed 32-bit integer into `u32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    ((v << 1i32) ^ (v >> 31i32)).to_u32()
+}
+
+/// Zigzag-decode an unsigned 32-bit integer to `i32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_u32(u: u32) -> i32 {
+    let half: u32 = u >> 1u32
+    let sign: u32 = 0u32 - (u & 1u32)
+    (half ^ sign).to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate & Zero-Alloc String Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute exact nanodegree coordinate: `offset + granularity * raw`.
+@inline(always)
+pub fn nano_coord(raw: i64, granularity: i32, offset: i64) -> i64 fails { OsmError } {
+    let scaled: i64 = checked_mul_i64(granularity.to_i64(), raw)?
+    checked_add_i64(offset, scaled)?
+}
+
+/// Convert nanodegrees (`10^-9` deg) to decimal degrees (`f64`).
+@inline(always)
+pub fn nano_to_deg(nano: i64) -> f64 {
+    nano.to_f64() * NANODEGREE_SCALE
+}
+
+/// Convert nanodegrees (`10^-9` deg) to decimicrodegrees (`10^-7` deg, `i32`).
+@inline(always)
+pub fn nano_to_decimicro(nano: i64) -> i32 {
+    (nano / 100i64).to_i32()
+}
+
+/// Zero-allocation byte-for-byte comparison between a `[u8]` slice and a `str`.
+@inline
+pub fn bytes_eq_str(bytes: [u8], s: str) -> bool {
+    let n: u64 = bytes.len()
+    if n != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

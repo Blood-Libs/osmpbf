@@ -1,0 +1,2422 @@
+/// OpenStreetMap PBF `OSMData` (`PrimitiveBlock`, `StringTable`, `PrimitiveGroup`,
+/// `Node`, `DenseNodes` + `DenseInfo`, `Way` + `LocationsOnWays`, `Relation`,
+/// `ChangeSet`) zero-allocation streaming views and iterators (`osmformat.proto`).
+namespace osmpbf
+
+// ---------------------------------------------------------------------------
+// Zero-Copy StringTable Indexing & Views
+// ---------------------------------------------------------------------------
+
+/// Zero-copy raw view over an `osmformat.StringTable` message (`repeated bytes s = 1`).
+@derive(Copy, Eq)
+pub struct StringTableView {
+    pub raw: [u8]
+}
+
+/// Zero-allocation iterator over raw entries in a `StringTableView`.
+@derive(Copy, Eq)
+pub struct StringTableIter {
+    pub r: ProtoReader
+}
+
+pub fn StringTableView.iter(st: StringTableView) -> StringTableIter from { st } {
+    StringTableIter { r: ProtoReader.new(st.raw) }
+}
+
+/// Return the next raw byte slice entry in `StringTable`, or `.None` at EOF.
+pub fn StringTableIter.next(mut it: StringTableIter) -> Option<[u8]> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 1u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(it.r.data[s..e])
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+/// O(1) zero-allocation string table index backed by caller-provided `[u32]` offset/length
+/// slices referencing bytes directly inside the uncompressed `PrimitiveBlock`.
+@derive(Copy, Eq)
+pub struct StringTableIndex {
+    pub raw: [u8]
+    pub offsets: [u32]
+    pub lengths: [u32]
+    pub len: u64
+}
+
+/// Build an O(1) `StringTable` index into caller-provided `offsets` and `lengths` buffers
+/// with zero heap allocations. Returns the exact entry count.
+pub fn index_string_table_into(
+    st_raw: [u8],
+    mut offsets: [u32],
+    mut lengths: [u32],
+    limits: OsmLimits,
+) -> u64 fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(st_raw)
+    let count: u64 = 0u64
+    let cap: u64 = if offsets.len() < lengths.len() { offsets.len() } else { lengths.len() }
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        if field_num == 1u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = r.read_bytes_span()?
+            let next_count: u64 = count + 1u64
+            if next_count > limits.max_string_table_entries {
+                fail .LimitExceeded { limit: limits.max_string_table_entries, actual: next_count }
+            }
+            if count >= cap {
+                fail .BufferTooSmall { needed: next_count, provided: cap }
+            }
+            let slen: u64 = e - s
+            if s > std.u32.MAX.to_u64() || slen > std.u32.MAX.to_u64() {
+                fail .IntegerOverflow
+            }
+            offsets[count] = s.to_u32()
+            lengths[count] = slen.to_u32()
+            count = next_count
+        } else {
+            r.skip_field(wire_type)?
+        }
+    }
+    count
+}
+
+/// Build an O(1) `StringTable` index into caller-provided buffers while validating UTF-8
+/// once per unique string table entry. Returns the exact entry count.
+pub fn index_string_table_utf8_into(
+    st_raw: [u8],
+    mut offsets: [u32],
+    mut lengths: [u32],
+    limits: OsmLimits,
+) -> u64 fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(st_raw)
+    let count: u64 = 0u64
+    let cap: u64 = if offsets.len() < lengths.len() { offsets.len() } else { lengths.len() }
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        if field_num == 1u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = r.read_utf8_span()?
+            let next_count: u64 = count + 1u64
+            if next_count > limits.max_string_table_entries {
+                fail .LimitExceeded { limit: limits.max_string_table_entries, actual: next_count }
+            }
+            if count >= cap {
+                fail .BufferTooSmall { needed: next_count, provided: cap }
+            }
+            let slen: u64 = e - s
+            if s > std.u32.MAX.to_u64() || slen > std.u32.MAX.to_u64() {
+                fail .IntegerOverflow
+            }
+            offsets[count] = s.to_u32()
+            lengths[count] = slen.to_u32()
+            count = next_count
+        } else {
+            r.skip_field(wire_type)?
+        }
+    }
+    count
+}
+
+/// Wrap indexed slices as an O(1) `StringTableIndex` view.
+@inline(always)
+pub fn StringTableIndex.from_slices(
+    raw: [u8],
+    offsets: [u32],
+    lengths: [u32],
+    len: u64,
+) -> StringTableIndex from { raw, offsets, lengths } {
+    StringTableIndex { raw, offsets, lengths, len }
+}
+
+/// O(1) zero-copy byte lookup in `StringTableIndex`.
+@inline(always)
+pub fn StringTableIndex.get_bytes(st: StringTableIndex, idx: u64) -> [u8] from { st } fails { OsmError } {
+    if idx >= st.len {
+        fail .StringTableIndexOutOfBounds { index: idx, len: st.len }
+    }
+    let off: u64 = st.offsets[idx].to_u64()
+    let slen: u64 = st.lengths[idx].to_u64()
+    st.raw[off..off + slen]
+}
+
+/// O(1) zero-copy UTF-8 validated byte lookup in `StringTableIndex`.
+@inline
+pub fn StringTableIndex.get_utf8_bytes(st: StringTableIndex, idx: u64) -> [u8] from { st } fails { OsmError } {
+    let raw: [u8] = st.get_bytes(idx)?
+    if !std.bytes.is_valid_utf8(raw) {
+        fail .InvalidUtf8
+    }
+    raw
+}
+
+/// O(1) zero-copy byte lookup using a signed `i32` string ID (as stored in `DenseNodes`/`Relation`).
+@inline(always)
+pub fn StringTableIndex.get_bytes_i32(st: StringTableIndex, idx: i32) -> [u8] from { st } fails { OsmError } {
+    if idx < 0i32 {
+        fail .StringTableIndexOutOfBounds { index: idx.to_i64().to_u64(), len: st.len }
+    }
+    st.get_bytes(idx.to_u64())?
+}
+
+/// O(1) zero-copy UTF-8 validated byte lookup using a signed `i32` string ID.
+@inline
+pub fn StringTableIndex.get_utf8_bytes_i32(st: StringTableIndex, idx: i32) -> [u8] from { st } fails { OsmError } {
+    if idx < 0i32 {
+        fail .StringTableIndexOutOfBounds { index: idx.to_i64().to_u64(), len: st.len }
+    }
+    st.get_utf8_bytes(idx.to_u64())?
+}
+
+/// O(1) owned `str` lookup in `StringTableIndex` (validates UTF-8).
+pub fn StringTableIndex.get_str(st: StringTableIndex, idx: u64) -> str fails { OsmError } {
+    let raw: [u8] = st.get_bytes(idx)?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+/// O(1) owned `str` lookup using a signed `i32` string ID.
+pub fn StringTableIndex.get_str_i32(st: StringTableIndex, idx: i32) -> str fails { OsmError } {
+    if idx < 0i32 {
+        fail .StringTableIndexOutOfBounds { index: idx.to_i64().to_u64(), len: st.len }
+    }
+    st.get_str(idx.to_u64())?
+}
+
+/// Owned, compact `StringTable` for blocks with arbitrary entry count (3 contiguous `Vec`s,
+/// zero per-string heap allocations).
+pub struct OwnedStringTable {
+    pub raw: Vec<u8>
+    pub offsets: Vec<u32>
+    pub lengths: Vec<u32>
+}
+
+/// Parse an `osmformat.StringTable` into a compact `OwnedStringTable`.
+pub fn OwnedStringTable.parse(st_raw: [u8], limits: OsmLimits) -> OwnedStringTable fails { OsmError } {
+    let raw_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st_raw.len())
+    raw_b.push_bytes(st_raw)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move raw_b)
+    let offsets: Vec<u32> = Vec.new()
+    let lengths: Vec<u32> = Vec.new()
+
+    let r: ProtoReader = ProtoReader.new(st_raw)
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        if field_num == 1u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = r.read_bytes_span()?
+            let next_count: u64 = offsets.len() + 1u64
+            if next_count > limits.max_string_table_entries {
+                fail .LimitExceeded { limit: limits.max_string_table_entries, actual: next_count }
+            }
+            let slen: u64 = e - s
+            if s > std.u32.MAX.to_u64() || slen > std.u32.MAX.to_u64() {
+                fail .IntegerOverflow
+            }
+            offsets.push(s.to_u32())
+            lengths.push(slen.to_u32())
+        } else {
+            r.skip_field(wire_type)?
+        }
+    }
+
+    OwnedStringTable { raw: move raw, offsets: move offsets, lengths: move lengths }
+}
+
+@inline(always)
+pub fn OwnedStringTable.len(st: OwnedStringTable) -> u64 {
+    st.offsets.len()
+}
+
+/// Borrow an `OwnedStringTable` as an O(1) `StringTableIndex` with zero copies.
+@inline(always)
+pub fn OwnedStringTable.as_index(st: OwnedStringTable) -> StringTableIndex from { st } {
+    StringTableIndex {
+        raw: st.raw.view_of(),
+        offsets: st.offsets.view_of(),
+        lengths: st.lengths.view_of(),
+        len: st.offsets.len(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata (`Info` & `DenseInfo`) and Tag Iterators
+// ---------------------------------------------------------------------------
+
+/// Optional non-geographic metadata attached to `Node`, `Way`, or `Relation`.
+@derive(Copy, Eq, Show)
+pub struct InfoView {
+    pub version: Option<i32>
+    pub raw_timestamp: Option<i64>
+    pub changeset: Option<i64>
+    pub uid: Option<i32>
+    pub user_sid: Option<u32>
+    pub visible: bool
+}
+
+/// Parse an `osmformat.Info` message zero-copy.
+pub fn parse_info_view(raw: [u8]) -> InfoView fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let version: Option<i32> = .None
+    let raw_timestamp: Option<i64> = .None
+    let changeset: Option<i64> = .None
+    let uid: Option<i32> = .None
+    let user_sid: Option<u32> = .None
+    let visible: bool = true
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                version = .Some(r.read_varint_i32()?)
+            }
+            2u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                raw_timestamp = .Some(r.read_varint_i64()?)
+            }
+            3u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                changeset = .Some(r.read_varint_i64()?)
+            }
+            4u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                uid = .Some(r.read_varint_i32()?)
+            }
+            5u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                user_sid = .Some(r.read_varint_u32()?)
+            }
+            6u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                visible = r.read_bool()?
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    InfoView { version, raw_timestamp, changeset, uid, user_sid, visible }
+}
+
+@inline(always)
+pub fn InfoView.deleted(info: InfoView) -> bool {
+    !info.visible
+}
+
+@inline(always)
+pub fn InfoView.milli_timestamp(info: InfoView, date_granularity: i32) -> Option<i64> fails { OsmError } {
+    let .Some(ts) = info.raw_timestamp else { return .None }
+    .Some(checked_mul_i64(ts, date_granularity.to_i64())?)
+}
+
+/// Optional metadata decoded for one `DenseNode` from `osmformat.DenseInfo`.
+@derive(Copy, Eq, Show)
+pub struct DenseNodeInfo {
+    pub version: i32
+    pub raw_timestamp: i64
+    pub changeset: i64
+    pub uid: i32
+    pub user_sid: i32
+    pub visible: bool
+}
+
+@inline(always)
+pub fn DenseNodeInfo.deleted(info: DenseNodeInfo) -> bool {
+    !info.visible
+}
+
+@inline(always)
+pub fn DenseNodeInfo.milli_timestamp(info: DenseNodeInfo, date_granularity: i32) -> i64 fails { OsmError } {
+    checked_mul_i64(info.raw_timestamp, date_granularity.to_i64())?
+}
+
+/// Zero-allocation iterator over parallel packed `(key_sid, val_sid)` tag pairs on
+/// `Node`, `Way`, or `Relation`.
+@derive(Copy, Eq)
+pub struct RawTagIter {
+    pub keys: PackedVarintIter
+    pub vals: PackedVarintIter
+}
+
+@inline
+pub fn RawTagIter.next(mut it: RawTagIter) -> Option<(u32, u32)> fails { OsmError } {
+    let ko: Option<u32> = it.keys.next_u32()?
+    let vo: Option<u32> = it.vals.next_u32()?
+    match (ko, vo) {
+        (.Some(k), .Some(v)) => .Some((k, v)),
+        (.None, .None) => .None,
+        _ => fail .InvalidProtobuf,
+    }
+}
+
+/// Zero-allocation iterator over `(key_sid, val_sid)` pairs for a single `DenseNode`.
+@derive(Copy, Eq)
+pub struct DenseRawTagIter {
+    pub kv: PackedVarintIter
+}
+
+@inline
+pub fn DenseRawTagIter.next(mut it: DenseRawTagIter) -> Option<(u32, u32)> fails { OsmError } {
+    let .Some(k) = it.kv.next_i32()? else { return .None }
+    if k < 0i32 {
+        fail .InvalidDenseNodes
+    }
+    let .Some(v) = it.kv.next_i32()? else { fail .InvalidDenseNodes }
+    if v < 0i32 {
+        fail .InvalidDenseNodes
+    }
+    .Some((k.to_u32(), v.to_u32()))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Node (`osmformat.Node`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single `osmformat.Node` element.
+@derive(Copy, Eq)
+pub struct NodeView {
+    pub id: i64
+    pub raw_lat: i64
+    pub raw_lon: i64
+    pub keys_raw: [u8]
+    pub vals_raw: [u8]
+    pub info: Option<InfoView>
+}
+
+pub fn parse_node_view(raw: [u8]) -> NodeView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let id: i64 = 0i64
+    let raw_lat: i64 = 0i64
+    let raw_lon: i64 = 0i64
+    let has_id: bool = false
+    let has_lat: bool = false
+    let has_lon: bool = false
+    let keys_raw: [u8] = []
+    let vals_raw: [u8] = []
+    let info: Option<InfoView> = .None
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                id = r.read_sint64()?
+                has_id = true
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                keys_raw = raw[s..e]
+            }
+            3u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                vals_raw = raw[s..e]
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                info = .Some(parse_info_view(raw[s..e])?)
+            }
+            8u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                raw_lat = r.read_sint64()?
+                has_lat = true
+            }
+            9u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                raw_lon = r.read_sint64()?
+                has_lon = true
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_id {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    if !has_lat {
+        fail .MissingRequiredField { field_id: 8u32 }
+    }
+    if !has_lon {
+        fail .MissingRequiredField { field_id: 9u32 }
+    }
+
+    NodeView { id, raw_lat, raw_lon, keys_raw, vals_raw, info }
+}
+
+@inline(always)
+pub fn NodeView.raw_tags(n: NodeView) -> RawTagIter from { n } {
+    RawTagIter {
+        keys: PackedVarintIter.new(n.keys_raw),
+        vals: PackedVarintIter.new(n.vals_raw),
+    }
+}
+
+@inline(always)
+pub fn NodeView.nano_lat(n: NodeView, b: PrimitiveBlockView) -> i64 fails { OsmError } {
+    nano_coord(n.raw_lat, b.granularity, b.lat_offset)?
+}
+
+@inline(always)
+pub fn NodeView.nano_lon(n: NodeView, b: PrimitiveBlockView) -> i64 fails { OsmError } {
+    nano_coord(n.raw_lon, b.granularity, b.lon_offset)?
+}
+
+@inline(always)
+pub fn NodeView.lat_deg(n: NodeView, b: PrimitiveBlockView) -> f64 fails { OsmError } {
+    nano_to_deg(n.nano_lat(b)?)
+}
+
+@inline(always)
+pub fn NodeView.lon_deg(n: NodeView, b: PrimitiveBlockView) -> f64 fails { OsmError } {
+    nano_to_deg(n.nano_lon(b)?)
+}
+
+// ---------------------------------------------------------------------------
+// 2. DenseNodes (`osmformat.DenseNodes` + `DenseInfo`) — Zero-Alloc Streaming
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one decoded node from a `DenseNodes` columnar group.
+@derive(Copy, Eq)
+pub struct DenseNodeView {
+    pub id: i64
+    pub raw_lat: i64
+    pub raw_lon: i64
+    /// Exact sub-slice of packed `int32` `(key_sid, val_sid)` pairs for this node (excluding `0` delimiter).
+    pub keys_vals_raw: [u8]
+    pub info: Option<DenseNodeInfo>
+}
+
+@inline(always)
+pub fn DenseNodeView.raw_tags(n: DenseNodeView) -> DenseRawTagIter from { n } {
+    DenseRawTagIter { kv: PackedVarintIter.new(n.keys_vals_raw) }
+}
+
+@inline(always)
+pub fn DenseNodeView.nano_lat(n: DenseNodeView, b: PrimitiveBlockView) -> i64 fails { OsmError } {
+    nano_coord(n.raw_lat, b.granularity, b.lat_offset)?
+}
+
+@inline(always)
+pub fn DenseNodeView.nano_lon(n: DenseNodeView, b: PrimitiveBlockView) -> i64 fails { OsmError } {
+    nano_coord(n.raw_lon, b.granularity, b.lon_offset)?
+}
+
+@inline(always)
+pub fn DenseNodeView.lat_deg(n: DenseNodeView, b: PrimitiveBlockView) -> f64 fails { OsmError } {
+    nano_to_deg(n.nano_lat(b)?)
+}
+
+@inline(always)
+pub fn DenseNodeView.lon_deg(n: DenseNodeView, b: PrimitiveBlockView) -> f64 fails { OsmError } {
+    nano_to_deg(n.nano_lon(b)?)
+}
+
+@inline(always)
+pub fn DenseNodeView.decimicro_lat(n: DenseNodeView, b: PrimitiveBlockView) -> i32 fails { OsmError } {
+    nano_to_decimicro(n.nano_lat(b)?)
+}
+
+@inline(always)
+pub fn DenseNodeView.decimicro_lon(n: DenseNodeView, b: PrimitiveBlockView) -> i32 fails { OsmError } {
+    nano_to_decimicro(n.nano_lon(b)?)
+}
+
+/// Zero-allocation streaming iterator over `osmformat.DenseNodes` packed delta arrays.
+///
+/// Decodes delta-encoded `id`, `lat`, `lon`, `0`-delimited `keys_vals`, and optional
+/// `DenseInfo` directly from the underlying protobuf slices with **0 heap allocations**
+/// (proven via `@budget(max_heap_allocs: 0)`).
+@derive(Copy, Eq)
+pub struct DenseNodeIter {
+    pub ids: PackedVarintIter
+    pub lats: PackedVarintIter
+    pub lons: PackedVarintIter
+    pub keys_vals: PackedVarintIter
+    pub has_keys_vals: bool
+    pub cur_id: i64
+    pub cur_lat: i64
+    pub cur_lon: i64
+
+    pub has_info: bool
+    pub info_version: PackedVarintIter
+    pub info_timestamp: PackedVarintIter
+    pub info_changeset: PackedVarintIter
+    pub info_uid: PackedVarintIter
+    pub info_user_sid: PackedVarintIter
+    pub info_visible: PackedVarintIter
+    pub has_visible: bool
+    pub cur_ts: i64
+    pub cur_cs: i64
+    pub cur_uid: i32
+    pub cur_user_sid: i32
+}
+
+pub fn DenseNodeIter.empty() -> DenseNodeIter {
+    let e: PackedVarintIter = PackedVarintIter.empty()
+    DenseNodeIter {
+        ids: e,
+        lats: e,
+        lons: e,
+        keys_vals: e,
+        has_keys_vals: false,
+        cur_id: 0i64,
+        cur_lat: 0i64,
+        cur_lon: 0i64,
+        has_info: false,
+        info_version: e,
+        info_timestamp: e,
+        info_changeset: e,
+        info_uid: e,
+        info_user_sid: e,
+        info_visible: e,
+        has_visible: false,
+        cur_ts: 0i64,
+        cur_cs: 0i64,
+        cur_uid: 0i32,
+        cur_user_sid: 0i32,
+    }
+}
+
+/// Construct a zero-allocation `DenseNodeIter` directly over a serialized `DenseNodes` slice.
+pub fn parse_dense_nodes_iter(raw: [u8]) -> DenseNodeIter from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let id_raw: [u8] = []
+    let lat_raw: [u8] = []
+    let lon_raw: [u8] = []
+    let kv_raw: [u8] = []
+    let has_kv: bool = false
+    let info_raw: [u8] = []
+    let has_info_msg: bool = false
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                id_raw = raw[s..e]
+            }
+            5u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                info_raw = raw[s..e]
+                has_info_msg = true
+            }
+            8u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                lat_raw = raw[s..e]
+            }
+            9u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                lon_raw = raw[s..e]
+            }
+            10u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                kv_raw = raw[s..e]
+                has_kv = kv_raw.len() > 0u64
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    let v_raw: [u8] = []
+    let ts_raw: [u8] = []
+    let cs_raw: [u8] = []
+    let uid_raw: [u8] = []
+    let usid_raw: [u8] = []
+    let vis_raw: [u8] = []
+    let has_vis: bool = false
+
+    if has_info_msg {
+        let ir: ProtoReader = ProtoReader.new(info_raw)
+        loop {
+            let .Some((fn2, wt2)) = ir.read_tag()? else { break }
+            match fn2 {
+                1u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    v_raw = info_raw[s..e]
+                }
+                2u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    ts_raw = info_raw[s..e]
+                }
+                3u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    cs_raw = info_raw[s..e]
+                }
+                4u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    uid_raw = info_raw[s..e]
+                }
+                5u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    usid_raw = info_raw[s..e]
+                }
+                6u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    vis_raw = info_raw[s..e]
+                    has_vis = vis_raw.len() > 0u64
+                }
+                _ => ir.skip_field(wt2)?,
+            }
+        }
+    }
+
+    let has_info_cols: bool = v_raw.len() > 0u64
+        || ts_raw.len() > 0u64
+        || cs_raw.len() > 0u64
+        || uid_raw.len() > 0u64
+        || usid_raw.len() > 0u64
+
+    DenseNodeIter {
+        ids: PackedVarintIter.new(id_raw),
+        lats: PackedVarintIter.new(lat_raw),
+        lons: PackedVarintIter.new(lon_raw),
+        keys_vals: PackedVarintIter.new(kv_raw),
+        has_keys_vals: has_kv,
+        cur_id: 0i64,
+        cur_lat: 0i64,
+        cur_lon: 0i64,
+        has_info: has_info_cols,
+        info_version: PackedVarintIter.new(v_raw),
+        info_timestamp: PackedVarintIter.new(ts_raw),
+        info_changeset: PackedVarintIter.new(cs_raw),
+        info_uid: PackedVarintIter.new(uid_raw),
+        info_user_sid: PackedVarintIter.new(usid_raw),
+        info_visible: PackedVarintIter.new(vis_raw),
+        has_visible: has_vis,
+        cur_ts: 0i64,
+        cur_cs: 0i64,
+        cur_uid: 0i32,
+        cur_user_sid: 0i32,
+    }
+}
+
+/// Decode the next `DenseNodeView` with zero heap allocations, or `.None` at end of group.
+@inline
+pub fn DenseNodeIter.next(mut it: DenseNodeIter) -> Option<DenseNodeView> from { it } fails { OsmError } {
+    let o_id: Option<i64> = it.ids.next_sint64()?
+    let o_lat: Option<i64> = it.lats.next_sint64()?
+    let o_lon: Option<i64> = it.lons.next_sint64()?
+
+    let (did, dlat, dlon): (i64, i64, i64) = match (o_id, o_lat, o_lon) {
+        (.Some(a), .Some(b), .Some(c)) => (a, b, c),
+        (.None, .None, .None) => return .None,
+        _ => fail .InvalidDenseNodes,
+    }
+
+    it.cur_id = checked_add_i64(it.cur_id, did)?
+    it.cur_lat = checked_add_i64(it.cur_lat, dlat)?
+    it.cur_lon = checked_add_i64(it.cur_lon, dlon)?
+
+    let kv_start: u64 = it.keys_vals.pos
+    let kv_end: u64 = kv_start
+    if it.has_keys_vals && !it.keys_vals.is_eof() {
+        loop {
+            let .Some(k) = it.keys_vals.next_i32()? else { break }
+            if k == 0i32 {
+                break
+            }
+            if k < 0i32 {
+                fail .InvalidDenseNodes
+            }
+            let .Some(v) = it.keys_vals.next_i32()? else { fail .InvalidDenseNodes }
+            if v < 0i32 {
+                fail .InvalidDenseNodes
+            }
+            kv_end = it.keys_vals.pos
+        }
+    }
+
+    let info: Option<DenseNodeInfo> = if it.has_info {
+        let ov: Option<i32> = it.info_version.next_i32()?
+        let ots: Option<i64> = it.info_timestamp.next_sint64()?
+        let ocs: Option<i64> = it.info_changeset.next_sint64()?
+        let ouid: Option<i32> = it.info_uid.next_sint32()?
+        let ousid: Option<i32> = it.info_user_sid.next_sint32()?
+        match (ov, ots, ocs, ouid, ousid) {
+            (.Some(ver), .Some(dts), .Some(dcs), .Some(duid), .Some(dusid)) => {
+                it.cur_ts = checked_add_i64(it.cur_ts, dts)?
+                it.cur_cs = checked_add_i64(it.cur_cs, dcs)?
+                it.cur_uid = checked_add_i32(it.cur_uid, duid)?
+                it.cur_user_sid = checked_add_i32(it.cur_user_sid, dusid)?
+                let vis: bool = if it.has_visible {
+                    it.info_visible.next_bool()? ?? true
+                } else {
+                    true
+                }
+                .Some(DenseNodeInfo {
+                    version: ver,
+                    raw_timestamp: it.cur_ts,
+                    changeset: it.cur_cs,
+                    uid: it.cur_uid,
+                    user_sid: it.cur_user_sid,
+                    visible: vis,
+                })
+            }
+            (.None, .None, .None, .None, .None) => .None,
+            _ => fail .InvalidDenseNodes,
+        }
+    } else {
+        .None
+    }
+
+    .Some(DenseNodeView {
+        id: it.cur_id,
+        raw_lat: it.cur_lat,
+        raw_lon: it.cur_lon,
+        keys_vals_raw: it.keys_vals.data[kv_start..kv_end],
+        info,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Way (`osmformat.Way`) + Zero-Alloc `WayRefIter` & `WayNodeLocationIter`
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single `osmformat.Way` element.
+@derive(Copy, Eq)
+pub struct WayView {
+    pub id: i64
+    pub keys_raw: [u8]
+    pub vals_raw: [u8]
+    pub refs_raw: [u8]
+    pub lat_raw: [u8]
+    pub lon_raw: [u8]
+    pub info: Option<InfoView>
+}
+
+pub fn parse_way_view(raw: [u8]) -> WayView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let id: i64 = 0i64
+    let has_id: bool = false
+    let keys_raw: [u8] = []
+    let vals_raw: [u8] = []
+    let refs_raw: [u8] = []
+    let lat_raw: [u8] = []
+    let lon_raw: [u8] = []
+    let info: Option<InfoView> = .None
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                id = r.read_varint_i64()?
+                has_id = true
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                keys_raw = raw[s..e]
+            }
+            3u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                vals_raw = raw[s..e]
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                info = .Some(parse_info_view(raw[s..e])?)
+            }
+            8u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                refs_raw = raw[s..e]
+            }
+            9u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                lat_raw = raw[s..e]
+            }
+            10u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                lon_raw = raw[s..e]
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_id {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+
+    WayView { id, keys_raw, vals_raw, refs_raw, lat_raw, lon_raw, info }
+}
+
+/// Zero-allocation iterator over delta-encoded node references (`Way.refs`).
+@derive(Copy, Eq)
+pub struct WayRefIter {
+    pub deltas: PackedVarintIter
+    pub current: i64
+}
+
+@inline
+pub fn WayRefIter.next(mut it: WayRefIter) -> Option<i64> fails { OsmError } {
+    let .Some(d) = it.deltas.next_sint64()? else { return .None }
+    it.current = checked_add_i64(it.current, d)?
+    .Some(it.current)
+}
+
+/// Decoded coordinate from optional `Way.lat`/`Way.lon` (`LocationsOnWays` feature).
+@derive(Copy, Eq, Show)
+pub struct WayNodeLocation {
+    pub nano_lat: i64
+    pub nano_lon: i64
+}
+
+@inline(always)
+pub fn WayNodeLocation.lat_deg(loc: WayNodeLocation) -> f64 {
+    nano_to_deg(loc.nano_lat)
+}
+
+@inline(always)
+pub fn WayNodeLocation.lon_deg(loc: WayNodeLocation) -> f64 {
+    nano_to_deg(loc.nano_lon)
+}
+
+@inline(always)
+pub fn WayNodeLocation.decimicro_lat(loc: WayNodeLocation) -> i32 {
+    nano_to_decimicro(loc.nano_lat)
+}
+
+@inline(always)
+pub fn WayNodeLocation.decimicro_lon(loc: WayNodeLocation) -> i32 {
+    nano_to_decimicro(loc.nano_lon)
+}
+
+/// Zero-allocation iterator over optional `LocationsOnWays` delta-encoded `(lat, lon)` pairs.
+@derive(Copy, Eq)
+pub struct WayNodeLocationIter {
+    pub dlats: PackedVarintIter
+    pub dlons: PackedVarintIter
+    pub cur_lat: i64
+    pub cur_lon: i64
+    pub granularity: i32
+    pub lat_offset: i64
+    pub lon_offset: i64
+}
+
+@inline
+pub fn WayNodeLocationIter.next(mut it: WayNodeLocationIter) -> Option<WayNodeLocation> fails { OsmError } {
+    let o_lat: Option<i64> = it.dlats.next_sint64()?
+    let o_lon: Option<i64> = it.dlons.next_sint64()?
+    match (o_lat, o_lon) {
+        (.Some(dlat), .Some(dlon)) => {
+            it.cur_lat = checked_add_i64(it.cur_lat, dlat)?
+            it.cur_lon = checked_add_i64(it.cur_lon, dlon)?
+            let nlat: i64 = nano_coord(it.cur_lat, it.granularity, it.lat_offset)?
+            let nlon: i64 = nano_coord(it.cur_lon, it.granularity, it.lon_offset)?
+            .Some(WayNodeLocation { nano_lat: nlat, nano_lon: nlon })
+        }
+        (.None, .None) => .None,
+        _ => fail .InvalidWay,
+    }
+}
+
+@inline(always)
+pub fn WayView.raw_tags(w: WayView) -> RawTagIter from { w } {
+    RawTagIter {
+        keys: PackedVarintIter.new(w.keys_raw),
+        vals: PackedVarintIter.new(w.vals_raw),
+    }
+}
+
+@inline(always)
+pub fn WayView.refs(w: WayView) -> WayRefIter from { w } {
+    WayRefIter { deltas: PackedVarintIter.new(w.refs_raw), current: 0i64 }
+}
+
+@inline(always)
+pub fn WayView.node_locations(w: WayView, b: PrimitiveBlockView) -> WayNodeLocationIter from { w } {
+    WayNodeLocationIter {
+        dlats: PackedVarintIter.new(w.lat_raw),
+        dlons: PackedVarintIter.new(w.lon_raw),
+        cur_lat: 0i64,
+        cur_lon: 0i64,
+        granularity: b.granularity,
+        lat_offset: b.lat_offset,
+        lon_offset: b.lon_offset,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Relation (`osmformat.Relation`) + Zero-Alloc `RelationMemberIter`
+// ---------------------------------------------------------------------------
+
+/// `osmformat.Relation.MemberType` enum (`NODE = 0`, `WAY = 1`, `RELATION = 2`).
+@derive(Copy, Eq, Show)
+pub enum MemberType {
+    Node
+    Way
+    Relation
+}
+
+@inline(always)
+pub fn MemberType.from_i32(v: i32) -> MemberType fails { OsmError } {
+    match v {
+        0i32 => .Node,
+        1i32 => .Way,
+        2i32 => .Relation,
+        _ => fail .InvalidEnumValue { value: v },
+    }
+}
+
+@inline(always)
+pub fn MemberType.to_u8(m: MemberType) -> u8 {
+    match m {
+        .Node => 0u8,
+        .Way => 1u8,
+        .Relation => 2u8,
+    }
+}
+
+/// Decoded member entry of an `osmformat.Relation`.
+@derive(Copy, Eq, Show)
+pub struct RelationMember {
+    pub role_sid: i32
+    pub member_id: i64
+    pub member_type: MemberType
+}
+
+/// Zero-copy view of a single `osmformat.Relation` element.
+@derive(Copy, Eq)
+pub struct RelationView {
+    pub id: i64
+    pub keys_raw: [u8]
+    pub vals_raw: [u8]
+    pub roles_sid_raw: [u8]
+    pub memids_raw: [u8]
+    pub types_raw: [u8]
+    pub info: Option<InfoView>
+}
+
+pub fn parse_relation_view(raw: [u8]) -> RelationView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let id: i64 = 0i64
+    let has_id: bool = false
+    let keys_raw: [u8] = []
+    let vals_raw: [u8] = []
+    let roles_sid_raw: [u8] = []
+    let memids_raw: [u8] = []
+    let types_raw: [u8] = []
+    let info: Option<InfoView> = .None
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                id = r.read_varint_i64()?
+                has_id = true
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                keys_raw = raw[s..e]
+            }
+            3u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                vals_raw = raw[s..e]
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                info = .Some(parse_info_view(raw[s..e])?)
+            }
+            8u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                roles_sid_raw = raw[s..e]
+            }
+            9u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                memids_raw = raw[s..e]
+            }
+            10u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                types_raw = raw[s..e]
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_id {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+
+    RelationView { id, keys_raw, vals_raw, roles_sid_raw, memids_raw, types_raw, info }
+}
+
+/// Zero-allocation parallel iterator over `Relation` members (`roles_sid`, delta `memids`, `types`).
+@derive(Copy, Eq)
+pub struct RelationMemberIter {
+    pub roles_sid: PackedVarintIter
+    pub memids: PackedVarintIter
+    pub types: PackedVarintIter
+    pub current_memid: i64
+}
+
+@inline
+pub fn RelationMemberIter.next(mut it: RelationMemberIter) -> Option<RelationMember> fails { OsmError } {
+    let o_role: Option<i32> = it.roles_sid.next_i32()?
+    let o_mem: Option<i64> = it.memids.next_sint64()?
+    let o_type: Option<i32> = it.types.next_i32()?
+
+    match (o_role, o_mem, o_type) {
+        (.Some(role_sid), .Some(d_mem), .Some(type_raw)) => {
+            it.current_memid = checked_add_i64(it.current_memid, d_mem)?
+            let member_type: MemberType = MemberType.from_i32(type_raw)?
+            .Some(RelationMember {
+                role_sid,
+                member_id: it.current_memid,
+                member_type,
+            })
+        }
+        (.None, .None, .None) => .None,
+        _ => fail .InvalidRelation,
+    }
+}
+
+@inline(always)
+pub fn RelationView.raw_tags(rel: RelationView) -> RawTagIter from { rel } {
+    RawTagIter {
+        keys: PackedVarintIter.new(rel.keys_raw),
+        vals: PackedVarintIter.new(rel.vals_raw),
+    }
+}
+
+@inline(always)
+pub fn RelationView.members(rel: RelationView) -> RelationMemberIter from { rel } {
+    RelationMemberIter {
+        roles_sid: PackedVarintIter.new(rel.roles_sid_raw),
+        memids: PackedVarintIter.new(rel.memids_raw),
+        types: PackedVarintIter.new(rel.types_raw),
+        current_memid: 0i64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ChangeSet (`osmformat.ChangeSet`)
+// ---------------------------------------------------------------------------
+
+/// Legacy `osmformat.ChangeSet` element (`required int64 id = 1`).
+@derive(Copy, Eq, Show)
+pub struct ChangeSetView {
+    pub id: i64
+}
+
+pub fn parse_changeset_view(raw: [u8]) -> ChangeSetView fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let id: i64 = 0i64
+    let has_id: bool = false
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        if field_num == 1u32 {
+            if wire_type != WIRE_VARINT {
+                fail .InvalidProtobuf
+            }
+            id = r.read_varint_i64()?
+            has_id = true
+        } else {
+            r.skip_field(wire_type)?
+        }
+    }
+    if !has_id {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    ChangeSetView { id }
+}
+
+// ---------------------------------------------------------------------------
+// PrimitiveBlockView, PrimitiveGroupView & Unified Zero-Alloc Element Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of an uncompressed `osmformat.PrimitiveBlock` message.
+@derive(Copy, Eq)
+pub struct PrimitiveBlockView {
+    pub raw: [u8]
+    pub stringtable_raw: [u8]
+    pub granularity: i32
+    pub lat_offset: i64
+    pub lon_offset: i64
+    pub date_granularity: i32
+    pub group_count: u64
+}
+
+/// Parse an uncompressed `osmformat.PrimitiveBlock` with zero heap allocations.
+pub fn PrimitiveBlockView.parse(
+    raw: [u8],
+    limits: OsmLimits,
+) -> PrimitiveBlockView from { raw } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(raw)
+    let has_st: bool = false
+    let st_raw: [u8] = []
+    let granularity: i32 = DEFAULT_GRANULARITY
+    let lat_offset: i64 = 0i64
+    let lon_offset: i64 = 0i64
+    let date_granularity: i32 = DEFAULT_DATE_GRANULARITY
+    let group_count: u64 = 0u64
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                st_raw = raw[s..e]
+                has_st = true
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = r.read_bytes_span()?
+                group_count += 1u64
+                if group_count > limits.max_elements_per_block {
+                    fail .LimitExceeded { limit: limits.max_elements_per_block, actual: group_count }
+                }
+            }
+            17u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                granularity = r.read_varint_i32()?
+                if granularity <= 0i32 {
+                    fail .InvalidProtobuf
+                }
+            }
+            18u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                date_granularity = r.read_varint_i32()?
+                if date_granularity <= 0i32 {
+                    fail .InvalidProtobuf
+                }
+            }
+            19u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                lat_offset = r.read_varint_i64()?
+            }
+            20u32 => {
+                if wire_type != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                lon_offset = r.read_varint_i64()?
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if !has_st {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+
+    PrimitiveBlockView {
+        raw,
+        stringtable_raw: st_raw,
+        granularity,
+        lat_offset,
+        lon_offset,
+        date_granularity,
+        group_count,
+    }
+}
+
+@inline(always)
+pub fn PrimitiveBlockView.string_table(b: PrimitiveBlockView) -> StringTableView from { b } {
+    StringTableView { raw: b.stringtable_raw }
+}
+
+/// Zero-copy view of one `osmformat.PrimitiveGroup` message.
+@derive(Copy, Eq)
+pub struct PrimitiveGroupView {
+    pub raw: [u8]
+}
+
+/// Zero-allocation iterator over `PrimitiveGroup` messages inside a `PrimitiveBlockView`.
+@derive(Copy, Eq)
+pub struct PrimitiveGroupIter {
+    pub r: ProtoReader
+}
+
+@inline(always)
+pub fn PrimitiveBlockView.groups(b: PrimitiveBlockView) -> PrimitiveGroupIter from { b } {
+    PrimitiveGroupIter { r: ProtoReader.new(b.raw) }
+}
+
+pub fn PrimitiveGroupIter.next(mut it: PrimitiveGroupIter) -> Option<PrimitiveGroupView> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 2u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(PrimitiveGroupView { raw: it.r.data[s..e] })
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+/// Per-type zero-allocation iterators on `PrimitiveGroupView`.
+@derive(Copy, Eq)
+pub struct GroupNodeIter {
+    pub r: ProtoReader
+}
+
+@derive(Copy, Eq)
+pub struct GroupWayIter {
+    pub r: ProtoReader
+}
+
+@derive(Copy, Eq)
+pub struct GroupRelationIter {
+    pub r: ProtoReader
+}
+
+@derive(Copy, Eq)
+pub struct GroupChangeSetIter {
+    pub r: ProtoReader
+}
+
+@inline(always)
+pub fn PrimitiveGroupView.nodes(g: PrimitiveGroupView) -> GroupNodeIter from { g } {
+    GroupNodeIter { r: ProtoReader.new(g.raw) }
+}
+
+@inline(always)
+pub fn PrimitiveGroupView.ways(g: PrimitiveGroupView) -> GroupWayIter from { g } {
+    GroupWayIter { r: ProtoReader.new(g.raw) }
+}
+
+@inline(always)
+pub fn PrimitiveGroupView.relations(g: PrimitiveGroupView) -> GroupRelationIter from { g } {
+    GroupRelationIter { r: ProtoReader.new(g.raw) }
+}
+
+@inline(always)
+pub fn PrimitiveGroupView.changesets(g: PrimitiveGroupView) -> GroupChangeSetIter from { g } {
+    GroupChangeSetIter { r: ProtoReader.new(g.raw) }
+}
+
+/// Extract the `DenseNodeIter` for this group (empty iterator if the group has no `dense` field).
+pub fn PrimitiveGroupView.dense_nodes(g: PrimitiveGroupView) -> DenseNodeIter from { g } fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(g.raw)
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { return DenseNodeIter.empty() }
+        if field_num == 2u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = r.read_bytes_span()?
+            return parse_dense_nodes_iter(g.raw[s..e])?
+        }
+        r.skip_field(wire_type)?
+    }
+}
+
+pub fn GroupNodeIter.next(mut it: GroupNodeIter) -> Option<NodeView> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 1u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(parse_node_view(it.r.data[s..e])?)
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+pub fn GroupWayIter.next(mut it: GroupWayIter) -> Option<WayView> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 3u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(parse_way_view(it.r.data[s..e])?)
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+pub fn GroupRelationIter.next(mut it: GroupRelationIter) -> Option<RelationView> from { it } fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 4u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(parse_relation_view(it.r.data[s..e])?)
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+pub fn GroupChangeSetIter.next(mut it: GroupChangeSetIter) -> Option<ChangeSetView> fails { OsmError } {
+    loop {
+        let .Some((field_num, wire_type)) = it.r.read_tag()? else { return .None }
+        if field_num == 5u32 {
+            if wire_type != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let (s, e): (u64, u64) = it.r.read_bytes_span()?
+            return .Some(parse_changeset_view(it.r.data[s..e])?)
+        }
+        it.r.skip_field(wire_type)?
+    }
+}
+
+/// Unified zero-copy element union covering all 5 `osmformat.PrimitiveGroup` element types.
+@derive(Copy, Eq)
+pub enum OsmElementView {
+    Node(NodeView)
+    DenseNode(DenseNodeView)
+    Way(WayView)
+    Relation(RelationView)
+    ChangeSet(ChangeSetView)
+}
+
+/// Internal offset-only dense-node cursor over an external byte buffer (zero self-borrowing).
+@derive(Copy, Eq)
+priv struct DenseSpanState {
+    pub id_pos: u64
+    pub id_end: u64
+    pub lat_pos: u64
+    pub lat_end: u64
+    pub lon_pos: u64
+    pub lon_end: u64
+    pub kv_pos: u64
+    pub kv_end: u64
+    pub has_keys_vals: bool
+    pub cur_id: i64
+    pub cur_lat: i64
+    pub cur_lon: i64
+    pub has_info: bool
+    pub ver_pos: u64
+    pub ver_end: u64
+    pub ts_pos: u64
+    pub ts_end: u64
+    pub cs_pos: u64
+    pub cs_end: u64
+    pub uid_pos: u64
+    pub uid_end: u64
+    pub usid_pos: u64
+    pub usid_end: u64
+    pub vis_pos: u64
+    pub vis_end: u64
+    pub has_visible: bool
+    pub cur_ts: i64
+    pub cur_cs: i64
+    pub cur_uid: i32
+    pub cur_user_sid: i32
+}
+
+priv fn DenseSpanState.empty() -> DenseSpanState {
+    DenseSpanState {
+        id_pos: 0u64, id_end: 0u64,
+        lat_pos: 0u64, lat_end: 0u64,
+        lon_pos: 0u64, lon_end: 0u64,
+        kv_pos: 0u64, kv_end: 0u64,
+        has_keys_vals: false,
+        cur_id: 0i64, cur_lat: 0i64, cur_lon: 0i64,
+        has_info: false,
+        ver_pos: 0u64, ver_end: 0u64,
+        ts_pos: 0u64, ts_end: 0u64,
+        cs_pos: 0u64, cs_end: 0u64,
+        uid_pos: 0u64, uid_end: 0u64,
+        usid_pos: 0u64, usid_end: 0u64,
+        vis_pos: 0u64, vis_end: 0u64,
+        has_visible: false,
+        cur_ts: 0i64, cur_cs: 0i64, cur_uid: 0i32, cur_user_sid: 0i32,
+    }
+}
+
+@inline
+priv fn read_varint_bounded(data: [u8], mut pos: u64, end: u64) -> Option<u64> fails { OsmError } {
+    if pos >= end {
+        return .None
+    }
+    let b0: u8 = data[pos]
+    pos += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some(b0.to_u64())
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    loop {
+        if pos >= end {
+            fail .Truncated { needed: 1u64, available: 0u64 }
+        }
+        let b: u8 = data[pos]
+        pos += 1u64
+        if shift == 63u64 {
+            if (b & 0xFEu8) != 0u8 {
+                fail .InvalidProtobuf
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return .Some(result)
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7u64
+    }
+}
+
+priv fn parse_dense_span_state(buf: [u8], base_start: u64, base_end: u64) -> DenseSpanState fails { OsmError } {
+    let r: ProtoReader = ProtoReader.new(buf[base_start..base_end])
+    let st: DenseSpanState = DenseSpanState.empty()
+    let info_s: u64 = 0u64
+    let info_e: u64 = 0u64
+    let has_info_msg: bool = false
+
+    loop {
+        let .Some((field_num, wire_type)) = r.read_tag()? else { break }
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                st.id_pos = base_start + s
+                st.id_end = base_start + e
+            }
+            5u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                info_s = base_start + s
+                info_e = base_start + e
+                has_info_msg = true
+            }
+            8u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                st.lat_pos = base_start + s
+                st.lat_end = base_start + e
+            }
+            9u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                st.lon_pos = base_start + s
+                st.lon_end = base_start + e
+            }
+            10u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = r.read_bytes_span()?
+                st.kv_pos = base_start + s
+                st.kv_end = base_start + e
+                st.has_keys_vals = e > s
+            }
+            _ => r.skip_field(wire_type)?,
+        }
+    }
+
+    if has_info_msg {
+        let ir: ProtoReader = ProtoReader.new(buf[info_s..info_e])
+        loop {
+            let .Some((fn2, wt2)) = ir.read_tag()? else { break }
+            match fn2 {
+                1u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.ver_pos = info_s + s
+                    st.ver_end = info_s + e
+                }
+                2u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.ts_pos = info_s + s
+                    st.ts_end = info_s + e
+                }
+                3u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.cs_pos = info_s + s
+                    st.cs_end = info_s + e
+                }
+                4u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.uid_pos = info_s + s
+                    st.uid_end = info_s + e
+                }
+                5u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.usid_pos = info_s + s
+                    st.usid_end = info_s + e
+                }
+                6u32 => {
+                    if wt2 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = ir.read_bytes_span()?
+                    st.vis_pos = info_s + s
+                    st.vis_end = info_s + e
+                    st.has_visible = e > s
+                }
+                _ => ir.skip_field(wt2)?,
+            }
+        }
+        st.has_info = st.ver_end > st.ver_pos
+            || st.ts_end > st.ts_pos
+            || st.cs_end > st.cs_pos
+            || st.uid_end > st.uid_pos
+            || st.usid_end > st.usid_pos
+    }
+
+    st
+}
+
+@inline
+priv fn dense_span_next(
+    buf: [u8],
+    mut st: DenseSpanState,
+) -> Option<DenseNodeView> from { buf } fails { OsmError } {
+    let o_id: Option<u64> = read_varint_bounded(buf, mut st.id_pos, st.id_end)?
+    let o_lat: Option<u64> = read_varint_bounded(buf, mut st.lat_pos, st.lat_end)?
+    let o_lon: Option<u64> = read_varint_bounded(buf, mut st.lon_pos, st.lon_end)?
+
+    let (did, dlat, dlon): (i64, i64, i64) = match (o_id, o_lat, o_lon) {
+        (.Some(a), .Some(b), .Some(c)) => (zigzag_decode_u64(a), zigzag_decode_u64(b), zigzag_decode_u64(c)),
+        (.None, .None, .None) => return .None,
+        _ => fail .InvalidDenseNodes,
+    }
+
+    st.cur_id = checked_add_i64(st.cur_id, did)?
+    st.cur_lat = checked_add_i64(st.cur_lat, dlat)?
+    st.cur_lon = checked_add_i64(st.cur_lon, dlon)?
+
+    let kv_start: u64 = st.kv_pos
+    let kv_slice_end: u64 = kv_start
+    if st.has_keys_vals && st.kv_pos < st.kv_end {
+        loop {
+            let .Some(ku) = read_varint_bounded(buf, mut st.kv_pos, st.kv_end)? else { break }
+            let ki: i64 = ku.to_i64()
+            if ki < std.i32.MIN.to_i64() || ki > std.i32.MAX.to_i64() {
+                fail .InvalidProtobuf
+            }
+            let k: i32 = ki.to_i32()
+            if k == 0i32 {
+                break
+            }
+            if k < 0i32 {
+                fail .InvalidDenseNodes
+            }
+            let .Some(vu) = read_varint_bounded(buf, mut st.kv_pos, st.kv_end)? else {
+                fail .InvalidDenseNodes
+            }
+            let vi: i64 = vu.to_i64()
+            if vi < 0i64 || vi > std.i32.MAX.to_i64() {
+                fail .InvalidDenseNodes
+            }
+            kv_slice_end = st.kv_pos
+        }
+    }
+
+    let info: Option<DenseNodeInfo> = if st.has_info {
+        let ov: Option<u64> = read_varint_bounded(buf, mut st.ver_pos, st.ver_end)?
+        let ots: Option<u64> = read_varint_bounded(buf, mut st.ts_pos, st.ts_end)?
+        let ocs: Option<u64> = read_varint_bounded(buf, mut st.cs_pos, st.cs_end)?
+        let ouid: Option<u64> = read_varint_bounded(buf, mut st.uid_pos, st.uid_end)?
+        let ousid: Option<u64> = read_varint_bounded(buf, mut st.usid_pos, st.usid_end)?
+        match (ov, ots, ocs, ouid, ousid) {
+            (.Some(vu), .Some(tsu), .Some(csu), .Some(uidu), .Some(usidu)) => {
+                let vi: i64 = vu.to_i64()
+                if vi < std.i32.MIN.to_i64() || vi > std.i32.MAX.to_i64() {
+                    fail .InvalidProtobuf
+                }
+                if uidu > std.u32.MAX.to_u64() || usidu > std.u32.MAX.to_u64() {
+                    fail .InvalidProtobuf
+                }
+                st.cur_ts = checked_add_i64(st.cur_ts, zigzag_decode_u64(tsu))?
+                st.cur_cs = checked_add_i64(st.cur_cs, zigzag_decode_u64(csu))?
+                st.cur_uid = checked_add_i32(st.cur_uid, zigzag_decode_u32(uidu.to_u32()))?
+                st.cur_user_sid = checked_add_i32(st.cur_user_sid, zigzag_decode_u32(usidu.to_u32()))?
+                let vis: bool = if st.has_visible {
+                    if read_varint_bounded(buf, mut st.vis_pos, st.vis_end)? is .Some(bv) {
+                        bv != 0u64
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+                .Some(DenseNodeInfo {
+                    version: vi.to_i32(),
+                    raw_timestamp: st.cur_ts,
+                    changeset: st.cur_cs,
+                    uid: st.cur_uid,
+                    user_sid: st.cur_user_sid,
+                    visible: vis,
+                })
+            }
+            (.None, .None, .None, .None, .None) => .None,
+            _ => fail .InvalidDenseNodes,
+        }
+    } else {
+        .None
+    }
+
+    .Some(DenseNodeView {
+        id: st.cur_id,
+        raw_lat: st.cur_lat,
+        raw_lon: st.cur_lon,
+        keys_vals_raw: buf[kv_start..kv_slice_end],
+        info,
+    })
+}
+
+/// Single-pass zero-allocation iterator streaming all elements across every `PrimitiveGroup`
+/// in a `PrimitiveBlockView`, enforcing `max_elements_per_block`.
+@derive(Copy, Eq)
+pub struct PrimitiveBlockElementIter {
+    pub block_raw: [u8]
+    pub block_pos: u64
+    pub group_pos: u64
+    pub group_end: u64
+    pub in_group: bool
+    pub dense: DenseSpanState
+    pub in_dense: bool
+    pub yielded: u64
+    pub max_elements: u64
+}
+
+pub fn PrimitiveBlockView.elements(
+    b: PrimitiveBlockView,
+    limits: OsmLimits,
+) -> PrimitiveBlockElementIter from { b } {
+    PrimitiveBlockElementIter {
+        block_raw: b.raw,
+        block_pos: 0u64,
+        group_pos: 0u64,
+        group_end: 0u64,
+        in_group: false,
+        dense: DenseSpanState.empty(),
+        in_dense: false,
+        yielded: 0u64,
+        max_elements: limits.max_elements_per_block,
+    }
+}
+
+/// Yield the next `OsmElementView` in wire order with zero heap allocations.
+pub fn PrimitiveBlockElementIter.next(
+    mut it: PrimitiveBlockElementIter,
+) -> Option<OsmElementView> from { it } fails { OsmError } {
+    loop {
+        if it.in_dense {
+            if dense_span_next(it.block_raw, mut it.dense)? is .Some(dn) {
+                it.yielded += 1u64
+                if it.yielded > it.max_elements {
+                    fail .LimitExceeded { limit: it.max_elements, actual: it.yielded }
+                }
+                return .Some(.DenseNode(dn))
+            }
+            it.in_dense = false
+        }
+
+        if !it.in_group {
+            let br: ProtoReader = ProtoReader { data: it.block_raw, pos: it.block_pos }
+            let found_group: bool = false
+            loop {
+                let .Some((fn0, wt0)) = br.read_tag()? else {
+                    it.block_pos = br.pos
+                    return .None
+                }
+                if fn0 == 2u32 {
+                    if wt0 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (gs, ge): (u64, u64) = br.read_bytes_span()?
+                    it.block_pos = br.pos
+                    it.group_pos = gs
+                    it.group_end = ge
+                    it.in_group = true
+                    found_group = true
+                    break
+                }
+                br.skip_field(wt0)?
+            }
+            if !found_group {
+                return .None
+            }
+        }
+
+        let gr: ProtoReader = ProtoReader { data: it.block_raw[0u64..it.group_end], pos: it.group_pos }
+        let .Some((field_num, wire_type)) = gr.read_tag()? else {
+            it.in_group = false
+            continue
+        }
+
+        match field_num {
+            1u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = gr.read_bytes_span()?
+                it.group_pos = gr.pos
+                let node: NodeView = parse_node_view(it.block_raw[s..e])?
+                it.yielded += 1u64
+                if it.yielded > it.max_elements {
+                    fail .LimitExceeded { limit: it.max_elements, actual: it.yielded }
+                }
+                return .Some(.Node(node))
+            }
+            2u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = gr.read_bytes_span()?
+                it.group_pos = gr.pos
+                it.dense = parse_dense_span_state(it.block_raw, s, e)?
+                it.in_dense = true
+            }
+            3u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = gr.read_bytes_span()?
+                it.group_pos = gr.pos
+                let way: WayView = parse_way_view(it.block_raw[s..e])?
+                it.yielded += 1u64
+                if it.yielded > it.max_elements {
+                    fail .LimitExceeded { limit: it.max_elements, actual: it.yielded }
+                }
+                return .Some(.Way(way))
+            }
+            4u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = gr.read_bytes_span()?
+                it.group_pos = gr.pos
+                let rel: RelationView = parse_relation_view(it.block_raw[s..e])?
+                it.yielded += 1u64
+                if it.yielded > it.max_elements {
+                    fail .LimitExceeded { limit: it.max_elements, actual: it.yielded }
+                }
+                return .Some(.Relation(rel))
+            }
+            5u32 => {
+                if wire_type != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = gr.read_bytes_span()?
+                it.group_pos = gr.pos
+                let cs: ChangeSetView = parse_changeset_view(it.block_raw[s..e])?
+                it.yielded += 1u64
+                if it.yielded > it.max_elements {
+                    fail .LimitExceeded { limit: it.max_elements, actual: it.yielded }
+                }
+                return .Some(.ChangeSet(cs))
+            }
+            _ => {
+                gr.skip_field(wire_type)?
+                it.group_pos = gr.pos
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-File Streaming Iterators (`OsmRawElementIter` & `OsmReader`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation whole-file element iterator for `.osm.pbf` files whose `OSMData`
+/// blobs are stored uncompressed (`Blob.raw`). Skips `OSMHeader` and unknown blobs.
+@derive(Copy, Eq)
+pub struct OsmRawElementIter {
+    pub data: [u8]
+    pub blob_pos: u64
+    pub limits: OsmLimits
+    pub block_start: u64
+    pub block_end: u64
+    pub block_pos: u64
+    pub group_pos: u64
+    pub group_end: u64
+    pub in_group: bool
+    pub dense: DenseSpanState
+    pub in_dense: bool
+    pub yielded_in_block: u64
+    pub has_block: bool
+    pub cur_st_start: u64
+    pub cur_st_end: u64
+    pub cur_granularity: i32
+    pub cur_lat_offset: i64
+    pub cur_lon_offset: i64
+    pub cur_date_granularity: i32
+    pub cur_group_count: u64
+}
+
+pub fn OsmRawElementIter.new(data: [u8], limits: OsmLimits) -> OsmRawElementIter from { data } {
+    OsmRawElementIter {
+        data,
+        blob_pos: 0u64,
+        limits,
+        block_start: 0u64,
+        block_end: 0u64,
+        block_pos: 0u64,
+        group_pos: 0u64,
+        group_end: 0u64,
+        in_group: false,
+        dense: DenseSpanState.empty(),
+        in_dense: false,
+        yielded_in_block: 0u64,
+        has_block: false,
+        cur_st_start: 0u64,
+        cur_st_end: 0u64,
+        cur_granularity: DEFAULT_GRANULARITY,
+        cur_lat_offset: 0i64,
+        cur_lon_offset: 0i64,
+        cur_date_granularity: DEFAULT_DATE_GRANULARITY,
+        cur_group_count: 0u64,
+    }
+}
+
+/// Borrow the currently active `PrimitiveBlockView` without copies.
+@inline(always)
+pub fn OsmRawElementIter.current_block_view(it: OsmRawElementIter) -> PrimitiveBlockView from { it } {
+    PrimitiveBlockView {
+        raw: it.data[it.block_start..it.block_end],
+        stringtable_raw: it.data[it.cur_st_start..it.cur_st_end],
+        granularity: it.cur_granularity,
+        lat_offset: it.cur_lat_offset,
+        lon_offset: it.cur_lon_offset,
+        date_granularity: it.cur_date_granularity,
+        group_count: it.cur_group_count,
+    }
+}
+
+priv fn locate_raw_blob_payload_span(
+    data: [u8],
+    offset: u64,
+    limits: OsmLimits,
+) -> (BlobKind, u64, u64, u64) fails { OsmError } {
+    let total: u64 = data.len()
+    let rem: u64 = total - offset
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let header_len: u64 = std.bytes.load_u32_be(data, offset).to_u64()
+    if header_len == 0u64 {
+        fail .InvalidBlobHeader
+    }
+    if header_len > limits.max_blob_header_bytes {
+        fail .HeaderTooBig { size: header_len }
+    }
+    let header_start: u64 = offset + 4u64
+    if header_len > total - header_start {
+        fail .Truncated { needed: header_len, available: total - header_start }
+    }
+    let header_end: u64 = header_start + header_len
+    let header: BlobHeaderView = parse_blob_header_view(data[header_start..header_end], limits)?
+    if header.data_size > total - header_end {
+        fail .Truncated { needed: header.data_size, available: total - header_end }
+    }
+    let blob_end: u64 = header_end + header.data_size
+    if header.kind != .OsmData {
+        return (header.kind, 0u64, 0u64, blob_end)
+    }
+
+    let br: ProtoReader = ProtoReader.new(data[header_end..blob_end])
+    let comp: BlobCompression = .Empty
+    let pay_s: u64 = 0u64
+    let pay_e: u64 = 0u64
+    let raw_sz: Option<u64> = .None
+    loop {
+        let .Some((fn0, wt0)) = br.read_tag()? else { break }
+        match fn0 {
+            1u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let (s, e): (u64, u64) = br.read_bytes_span()?
+                pay_s = header_end + s
+                pay_e = header_end + e
+                comp = .Raw
+            }
+            2u32 => {
+                if wt0 != WIRE_VARINT {
+                    fail .InvalidProtobuf
+                }
+                let rs: i32 = br.read_varint_i32()?
+                if rs < 0i32 {
+                    fail .InvalidProtobuf
+                }
+                raw_sz = .Some(rs.to_u64())
+            }
+            3u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = br.read_bytes_span()?
+                comp = .Zlib
+            }
+            4u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = br.read_bytes_span()?
+                comp = .Lzma
+            }
+            5u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = br.read_bytes_span()?
+                comp = .Bzip2Obsolete
+            }
+            6u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = br.read_bytes_span()?
+                comp = .Lz4
+            }
+            7u32 => {
+                if wt0 != WIRE_LEN {
+                    fail .InvalidProtobuf
+                }
+                let _ = br.read_bytes_span()?
+                comp = .Zstd
+            }
+            _ => br.skip_field(wt0)?,
+        }
+    }
+
+    match comp {
+        .Raw => {
+            let plen: u64 = pay_e - pay_s
+            if plen > limits.max_blob_uncompressed_bytes {
+                fail .LimitExceeded { limit: limits.max_blob_uncompressed_bytes, actual: plen }
+            }
+            if raw_sz is .Some(exp) {
+                if exp != plen {
+                    fail .RawSizeMismatch { expected: exp, actual: plen }
+                }
+            }
+            (.OsmData, pay_s, pay_e, blob_end)
+        }
+        .Zlib => fail .UnsupportedCompression { kind: 3u8 },
+        .Lzma => fail .UnsupportedCompression { kind: 4u8 },
+        .Bzip2Obsolete => fail .UnsupportedCompression { kind: 5u8 },
+        .Lz4 => fail .UnsupportedCompression { kind: 6u8 },
+        .Zstd => fail .UnsupportedCompression { kind: 7u8 },
+        .Empty => fail .EmptyBlob,
+    }
+}
+
+/// Return the next `OsmElementView` across all `Raw` `OSMData` blobs with zero heap allocations.
+pub fn OsmRawElementIter.next(
+    mut it: OsmRawElementIter,
+) -> Option<OsmElementView> from { it } fails { OsmError } {
+    loop {
+        if it.has_block {
+            if it.in_dense {
+                if dense_span_next(it.data, mut it.dense)? is .Some(dn) {
+                    it.yielded_in_block += 1u64
+                    if it.yielded_in_block > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: it.yielded_in_block }
+                    }
+                    return .Some(.DenseNode(dn))
+                }
+                it.in_dense = false
+            }
+
+            if !it.in_group {
+                let br: ProtoReader = ProtoReader { data: it.data[0u64..it.block_end], pos: it.block_pos }
+                let found: bool = false
+                loop {
+                    let .Some((fn0, wt0)) = br.read_tag()? else {
+                        it.block_pos = br.pos
+                        break
+                    }
+                    if fn0 == 2u32 {
+                        if wt0 != WIRE_LEN {
+                            fail .InvalidProtobuf
+                        }
+                        let (gs, ge): (u64, u64) = br.read_bytes_span()?
+                        it.block_pos = br.pos
+                        it.group_pos = gs
+                        it.group_end = ge
+                        it.in_group = true
+                        found = true
+                        break
+                    }
+                    br.skip_field(wt0)?
+                }
+                if !found {
+                    it.has_block = false
+                    continue
+                }
+            }
+
+            let gr: ProtoReader = ProtoReader { data: it.data[0u64..it.group_end], pos: it.group_pos }
+            let .Some((field_num, wire_type)) = gr.read_tag()? else {
+                it.in_group = false
+                continue
+            }
+
+            match field_num {
+                1u32 => {
+                    if wire_type != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = gr.read_bytes_span()?
+                    it.group_pos = gr.pos
+                    let node: NodeView = parse_node_view(it.data[s..e])?
+                    it.yielded_in_block += 1u64
+                    if it.yielded_in_block > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: it.yielded_in_block }
+                    }
+                    return .Some(.Node(node))
+                }
+                2u32 => {
+                    if wire_type != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = gr.read_bytes_span()?
+                    it.group_pos = gr.pos
+                    it.dense = parse_dense_span_state(it.data, s, e)?
+                    it.in_dense = true
+                }
+                3u32 => {
+                    if wire_type != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = gr.read_bytes_span()?
+                    it.group_pos = gr.pos
+                    let way: WayView = parse_way_view(it.data[s..e])?
+                    it.yielded_in_block += 1u64
+                    if it.yielded_in_block > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: it.yielded_in_block }
+                    }
+                    return .Some(.Way(way))
+                }
+                4u32 => {
+                    if wire_type != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = gr.read_bytes_span()?
+                    it.group_pos = gr.pos
+                    let rel: RelationView = parse_relation_view(it.data[s..e])?
+                    it.yielded_in_block += 1u64
+                    if it.yielded_in_block > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: it.yielded_in_block }
+                    }
+                    return .Some(.Relation(rel))
+                }
+                5u32 => {
+                    if wire_type != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = gr.read_bytes_span()?
+                    it.group_pos = gr.pos
+                    let cs: ChangeSetView = parse_changeset_view(it.data[s..e])?
+                    it.yielded_in_block += 1u64
+                    if it.yielded_in_block > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: it.yielded_in_block }
+                    }
+                    return .Some(.ChangeSet(cs))
+                }
+                _ => {
+                    gr.skip_field(wire_type)?
+                    it.group_pos = gr.pos
+                }
+            }
+            continue
+        }
+
+        if it.blob_pos >= it.data.len() {
+            return .None
+        }
+        let (kind, pay_s, pay_e, next_blob_pos): (BlobKind, u64, u64, u64) =
+            locate_raw_blob_payload_span(it.data, it.blob_pos, it.limits)?
+        it.blob_pos = next_blob_pos
+        if kind != .OsmData {
+            continue
+        }
+
+        // Parse block header scalars + stringtable span without storing self-borrows
+        let pr: ProtoReader = ProtoReader { data: it.data[0u64..pay_e], pos: pay_s }
+        let has_st: bool = false
+        let st_s: u64 = 0u64
+        let st_e: u64 = 0u64
+        let gran: i32 = DEFAULT_GRANULARITY
+        let dgran: i32 = DEFAULT_DATE_GRANULARITY
+        let lato: i64 = 0i64
+        let lono: i64 = 0i64
+        let gcnt: u64 = 0u64
+        loop {
+            let .Some((fn0, wt0)) = pr.read_tag()? else { break }
+            match fn0 {
+                1u32 => {
+                    if wt0 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let (s, e): (u64, u64) = pr.read_bytes_span()?
+                    st_s = s
+                    st_e = e
+                    has_st = true
+                }
+                2u32 => {
+                    if wt0 != WIRE_LEN {
+                        fail .InvalidProtobuf
+                    }
+                    let _ = pr.read_bytes_span()?
+                    gcnt += 1u64
+                    if gcnt > it.limits.max_elements_per_block {
+                        fail .LimitExceeded { limit: it.limits.max_elements_per_block, actual: gcnt }
+                    }
+                }
+                17u32 => {
+                    if wt0 != WIRE_VARINT {
+                        fail .InvalidProtobuf
+                    }
+                    gran = pr.read_varint_i32()?
+                    if gran <= 0i32 {
+                        fail .InvalidProtobuf
+                    }
+                }
+                18u32 => {
+                    if wt0 != WIRE_VARINT {
+                        fail .InvalidProtobuf
+                    }
+                    dgran = pr.read_varint_i32()?
+                    if dgran <= 0i32 {
+                        fail .InvalidProtobuf
+                    }
+                }
+                19u32 => {
+                    if wt0 != WIRE_VARINT {
+                        fail .InvalidProtobuf
+                    }
+                    lato = pr.read_varint_i64()?
+                }
+                20u32 => {
+                    if wt0 != WIRE_VARINT {
+                        fail .InvalidProtobuf
+                    }
+                    lono = pr.read_varint_i64()?
+                }
+                _ => pr.skip_field(wt0)?,
+            }
+        }
+        if !has_st {
+            fail .MissingRequiredField { field_id: 1u32 }
+        }
+
+        it.block_start = pay_s
+        it.block_end = pay_e
+        it.block_pos = pay_s
+        it.group_pos = 0u64
+        it.group_end = 0u64
+        it.in_group = false
+        it.in_dense = false
+        it.yielded_in_block = 0u64
+        it.has_block = true
+        it.cur_st_start = st_s
+        it.cur_st_end = st_e
+        it.cur_granularity = gran
+        it.cur_lat_offset = lato
+        it.cur_lon_offset = lono
+        it.cur_date_granularity = dgran
+        it.cur_group_count = gcnt
+    }
+}
+
+/// High-level streaming reader for any `.osm.pbf` file (`Raw` or `Zlib`), reusing a single
+/// internal scratch buffer across all blobs.
+pub struct OsmReader {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub limits: OsmLimits
+    pub scratch: std.bytes.Bytes
+}
+
+pub fn OsmReader.from_bytes(data: [u8], limits: OsmLimits) -> OsmReader {
+    let copy_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    copy_b.push_bytes(data)
+    OsmReader {
+        data: std.bytes.Bytes.into_vec(move copy_b),
+        pos: 0u64,
+        limits,
+        scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// Decoded block kind returned by `OsmReader.next_block`.
+@derive(Copy, Eq, Show)
+pub enum DecodedBlockKind {
+    OsmHeader
+    OsmData
+    Unknown
+}
+
+/// Advance to the next blob, decoding its uncompressed payload into `r.scratch` (reused),
+/// and return its `DecodedBlockKind` (or `.None` at EOF). Call `r.header_view()` or
+/// `r.primitive_block_view()` immediately afterward.
+pub fn OsmReader.next_block(mut r: OsmReader) -> Option<DecodedBlockKind> fails { OsmError } {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let (blob, next_pos): (BlobView, u64) = parse_blob_at_offset(r.data.view_of(), r.pos, r.limits)?
+    r.pos = next_pos
+    match blob.header.kind {
+        .OsmHeader => {
+            let _ = decode_blob_into_bytes(blob, mut r.scratch, r.limits)?
+            .Some(.OsmHeader)
+        }
+        .OsmData => {
+            let _ = decode_blob_into_bytes(blob, mut r.scratch, r.limits)?
+            .Some(.OsmData)
+        }
+        .Unknown => {
+            r.scratch.clear()
+            .Some(.Unknown)
+        }
+    }
+}
+
+/// Parse the last decoded `OSMHeader` payload sitting in `r.scratch` zero-copy.
+pub fn OsmReader.header_view(r: OsmReader) -> HeaderBlockView from { r } fails { OsmError } {
+    HeaderBlockView.parse(r.scratch.view_of())?
+}
+
+/// Parse the last decoded `OSMData` payload sitting in `r.scratch` zero-copy.
+pub fn OsmReader.primitive_block_view(r: OsmReader) -> PrimitiveBlockView from { r } fails { OsmError } {
+    PrimitiveBlockView.parse(r.scratch.view_of(), r.limits)?
+}

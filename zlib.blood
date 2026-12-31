@@ -1,0 +1,901 @@
+/// Pure-Blood RFC 1950 ZLIB + RFC 1951 DEFLATE (inflate & deflate) + Adler-32 checksum.
+///
+/// Zero external dependencies, zero C/FFI, compatible with native LLVM, BIR VM, and
+/// freestanding `wasm32-unknown-unknown`. Enforces strict anti-zip-bomb `max_out`
+/// limits on every emitted byte and verifies the trailing RFC 1950 big-endian Adler-32.
+///
+/// Provides both:
+/// - Zero-allocation slice inflation (`zlib_decompress_into_slice`) for `@budget(max_heap_allocs: 0)`
+///   workflows using a caller-owned reusable scratch buffer `[u8]`.
+/// - Dynamic `std.bytes.Bytes` / `Vec<u8>` inflation and compression for general use and writing.
+namespace osmpbf
+
+const ADLER_MOD: u32 = 65_521u32
+
+// ---------------------------------------------------------------------------
+// RFC 1950 Adler-32 Checksum
+// ---------------------------------------------------------------------------
+
+/// Incremental RFC 1950 Adler-32 checksum accumulator.
+@derive(Copy, Eq, Show)
+pub struct Adler32 {
+    pub s1: u32
+    pub s2: u32
+}
+
+pub fn Adler32.new() -> Adler32 {
+    Adler32 { s1: 1u32, s2: 0u32 }
+}
+
+/// Update checksum over a byte slice using deferred modulo (NMAX = 5552 bytes per chunk).
+pub fn Adler32.update(mut a: Adler32, data: [u8]) {
+    let s1: u32 = a.s1
+    let s2: u32 = a.s2
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let rem: u64 = n - pos
+        let chunk: u64 = if rem > 5552u64 { 5552u64 } else { rem }
+        let end: u64 = pos + chunk
+        while pos < end {
+            s1 += data[pos].to_u32()
+            s2 += s1
+            pos += 1u64
+        }
+        s1 = s1 % ADLER_MOD
+        s2 = s2 % ADLER_MOD
+    }
+    a.s1 = s1
+    a.s2 = s2
+}
+
+@inline(always)
+pub fn Adler32.finish(a: Adler32) -> u32 {
+    (a.s2 << 16u32) | a.s1
+}
+
+/// Compute RFC 1950 Adler-32 checksum of a byte slice in one pass.
+pub fn adler32(data: [u8]) -> u32 {
+    let a: Adler32 = Adler32.new()
+    a.update(data)
+    a.finish()
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 DEFLATE Bit Reader & Canonical Huffman Decoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DeflateBitReader {
+    pub data: [u8]
+    pub pos: u64
+    pub bit_buf: u64
+    pub bit_count: u32
+}
+
+priv fn DeflateBitReader.new(data: [u8]) -> DeflateBitReader from { data } {
+    DeflateBitReader { data, pos: 0u64, bit_buf: 0u64, bit_count: 0u32 }
+}
+
+@inline(always)
+priv fn DeflateBitReader.ensure(mut r: DeflateBitReader, nbits: u32) fails { OsmError } {
+    while r.bit_count < nbits {
+        if r.pos >= r.data.len() {
+            fail .InvalidDeflateStream
+        }
+        r.bit_buf = r.bit_buf | (r.data[r.pos].to_u64() << r.bit_count.to_u64())
+        r.pos += 1u64
+        r.bit_count += 8u32
+    }
+}
+
+@inline(always)
+priv fn DeflateBitReader.read_bits(mut r: DeflateBitReader, nbits: u32) -> u32 fails { OsmError } {
+    if nbits == 0u32 {
+        return 0u32
+    }
+    r.ensure(nbits)?
+    let mask: u64 = (1u64 << nbits.to_u64()) - 1u64
+    let v: u32 = (r.bit_buf & mask).to_u32()
+    r.bit_buf = r.bit_buf >> nbits.to_u64()
+    r.bit_count -= nbits
+    v
+}
+
+priv fn DeflateBitReader.align_to_byte(mut r: DeflateBitReader) {
+    let rem: u32 = r.bit_count & 7u32
+    if rem != 0u32 {
+        r.bit_buf = r.bit_buf >> rem.to_u64()
+        r.bit_count -= rem
+    }
+}
+
+/// Read one byte after `align_to_byte()`, draining any bytes buffered in `bit_buf` first.
+@inline(always)
+priv fn DeflateBitReader.read_aligned_byte(mut r: DeflateBitReader) -> u8 fails { OsmError } {
+    if r.bit_count >= 8u32 {
+        let b: u8 = (r.bit_buf & 0xFFu64).to_u8()
+        r.bit_buf = r.bit_buf >> 8u64
+        r.bit_count -= 8u32
+        return b
+    }
+    if r.pos >= r.data.len() {
+        fail .InvalidDeflateStream
+    }
+    let b: u8 = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn DeflateBitReader.read_aligned_u16_le(mut r: DeflateBitReader) -> u16 fails { OsmError } {
+    let lo: u32 = r.read_aligned_byte()?.to_u32()
+    let hi: u32 = r.read_aligned_byte()?.to_u32()
+    (lo | (hi << 8u32)).to_u16()
+}
+
+priv fn DeflateBitReader.read_aligned_u32_be(mut r: DeflateBitReader) -> u32 fails { OsmError } {
+    let b0: u32 = r.read_aligned_byte()?.to_u32()
+    let b1: u32 = r.read_aligned_byte()?.to_u32()
+    let b2: u32 = r.read_aligned_byte()?.to_u32()
+    let b3: u32 = r.read_aligned_byte()?.to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Canonical Huffman table supporting codes of length `1..=15` bits.
+priv struct HuffTable {
+    pub count: [u16; 16]
+    pub symbol: [u16; 288]
+    pub max_bits: u32
+}
+
+priv fn build_huff_table(lengths: [u8], num_syms: u64) -> HuffTable fails { OsmError } {
+    let count: [u16; 16] = [0u16; 16]
+    let symbol: [u16; 288] = [0u16; 288]
+    let max_bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < num_syms {
+        let len: u8 = lengths[i]
+        if len > 15u8 {
+            fail .InvalidDeflateStream
+        }
+        if len > 0u8 {
+            count[len.to_u64()] += 1u16
+            if len.to_u32() > max_bits {
+                max_bits = len.to_u32()
+            }
+        }
+        i += 1u64
+    }
+
+    if max_bits == 0u32 {
+        return HuffTable { count, symbol, max_bits: 0u32 }
+    }
+
+    // Check over-subscribed Kraft inequality
+    let left: i32 = 1i32
+    let b: u64 = 1u64
+    while b <= 15u64 {
+        left = (left << 1i32) - count[b].to_i32()
+        if left < 0i32 {
+            fail .InvalidDeflateStream
+        }
+        b += 1u64
+    }
+
+    let offs: [u16; 16] = [0u16; 16]
+    let b2: u64 = 1u64
+    while b2 < 15u64 {
+        offs[b2 + 1u64] = offs[b2] + count[b2]
+        b2 += 1u64
+    }
+
+    let s: u64 = 0u64
+    while s < num_syms {
+        let len: u8 = lengths[s]
+        if len != 0u8 {
+            let idx: u64 = offs[len.to_u64()].to_u64()
+            if idx >= 288u64 {
+                fail .InvalidDeflateStream
+            }
+            symbol[idx] = s.to_u16()
+            offs[len.to_u64()] += 1u16
+        }
+        s += 1u64
+    }
+
+    HuffTable { count, symbol, max_bits }
+}
+
+@inline
+priv fn huff_decode(t: HuffTable, mut r: DeflateBitReader) -> u32 fails { OsmError } {
+    if t.max_bits == 0u32 {
+        fail .InvalidDeflateStream
+    }
+    let code: u32 = 0u32
+    let first: u32 = 0u32
+    let index: u32 = 0u32
+    let len: u32 = 1u32
+    while len <= t.max_bits {
+        let bit: u32 = r.read_bits(1u32)?
+        code = (code << 1u32) | bit
+        let c: u32 = t.count[len.to_u64()].to_u32()
+        if code >= first && (code - first) < c {
+            let sym_idx: u64 = (index + (code - first)).to_u64()
+            return t.symbol[sym_idx].to_u32()
+        }
+        index += c
+        first = (first + c) << 1u32
+        len += 1u32
+    }
+    fail .InvalidDeflateStream
+}
+
+priv fn build_fixed_litlen_table() -> HuffTable fails { OsmError } {
+    let lens: [u8; 288] = [0u8; 288]
+    let i: u64 = 0u64
+    while i <= 143u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+    while i <= 255u64 {
+        lens[i] = 9u8
+        i += 1u64
+    }
+    while i <= 279u64 {
+        lens[i] = 7u8
+        i += 1u64
+    }
+    while i <= 287u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+    build_huff_table(lens, 288u64)?
+}
+
+priv fn build_fixed_dist_table() -> HuffTable fails { OsmError } {
+    let lens: [u8; 32] = [5u8; 32]
+    build_huff_table(lens, 32u64)?
+}
+
+priv fn decode_length_base(code: u32) -> (u32, u32) fails { OsmError } {
+    match code {
+        257u32 => (3u32, 0u32),
+        258u32 => (4u32, 0u32),
+        259u32 => (5u32, 0u32),
+        260u32 => (6u32, 0u32),
+        261u32 => (7u32, 0u32),
+        262u32 => (8u32, 0u32),
+        263u32 => (9u32, 0u32),
+        264u32 => (10u32, 0u32),
+        265u32 => (11u32, 1u32),
+        266u32 => (13u32, 1u32),
+        267u32 => (15u32, 1u32),
+        268u32 => (17u32, 1u32),
+        269u32 => (19u32, 2u32),
+        270u32 => (23u32, 2u32),
+        271u32 => (27u32, 2u32),
+        272u32 => (31u32, 2u32),
+        273u32 => (35u32, 3u32),
+        274u32 => (43u32, 3u32),
+        275u32 => (51u32, 3u32),
+        276u32 => (59u32, 3u32),
+        277u32 => (67u32, 4u32),
+        278u32 => (83u32, 4u32),
+        279u32 => (99u32, 4u32),
+        280u32 => (115u32, 4u32),
+        281u32 => (131u32, 5u32),
+        282u32 => (163u32, 5u32),
+        283u32 => (195u32, 5u32),
+        284u32 => (227u32, 5u32),
+        285u32 => (258u32, 0u32),
+        _ => fail .InvalidDeflateStream,
+    }
+}
+
+priv fn decode_dist_base(code: u32) -> (u32, u32) fails { OsmError } {
+    match code {
+        0u32 => (1u32, 0u32),
+        1u32 => (2u32, 0u32),
+        2u32 => (3u32, 0u32),
+        3u32 => (4u32, 0u32),
+        4u32 => (5u32, 1u32),
+        5u32 => (7u32, 1u32),
+        6u32 => (9u32, 2u32),
+        7u32 => (13u32, 2u32),
+        8u32 => (17u32, 3u32),
+        9u32 => (25u32, 3u32),
+        10u32 => (33u32, 4u32),
+        11u32 => (49u32, 4u32),
+        12u32 => (65u32, 5u32),
+        13u32 => (97u32, 5u32),
+        14u32 => (129u32, 6u32),
+        15u32 => (193u32, 6u32),
+        16u32 => (257u32, 7u32),
+        17u32 => (385u32, 7u32),
+        18u32 => (513u32, 8u32),
+        19u32 => (769u32, 8u32),
+        20u32 => (1025u32, 9u32),
+        21u32 => (1537u32, 9u32),
+        22u32 => (2049u32, 10u32),
+        23u32 => (3073u32, 10u32),
+        24u32 => (4097u32, 11u32),
+        25u32 => (6145u32, 11u32),
+        26u32 => (8193u32, 12u32),
+        27u32 => (12289u32, 12u32),
+        28u32 => (16385u32, 13u32),
+        29u32 => (24577u32, 13u32),
+        _ => fail .InvalidDeflateStream,
+    }
+}
+
+priv fn parse_dynamic_tables(mut r: DeflateBitReader) -> (HuffTable, HuffTable) fails { OsmError } {
+    let cl_order: [u64; 19] = [
+        16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64,
+        11u64, 4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64,
+    ]
+    let hlit: u64 = (r.read_bits(5u32)? + 257u32).to_u64()
+    let hdist: u64 = (r.read_bits(5u32)? + 1u32).to_u64()
+    let hclen: u64 = (r.read_bits(4u32)? + 4u32).to_u64()
+    if hlit > 286u64 || hdist > 30u64 {
+        fail .InvalidDeflateStream
+    }
+
+    let cl_lens: [u8; 19] = [0u8; 19]
+    let ci: u64 = 0u64
+    while ci < hclen {
+        cl_lens[cl_order[ci]] = r.read_bits(3u32)?.to_u8()
+        ci += 1u64
+    }
+    let cl_table: HuffTable = build_huff_table(cl_lens, 19u64)?
+
+    let total_codes: u64 = hlit + hdist
+    let all_lens: [u8; 320] = [0u8; 320]
+    let idx: u64 = 0u64
+    while idx < total_codes {
+        let sym: u32 = huff_decode(cl_table, mut r)?
+        if sym < 16u32 {
+            all_lens[idx] = sym.to_u8()
+            idx += 1u64
+        } else if sym == 16u32 {
+            if idx == 0u64 {
+                fail .InvalidDeflateStream
+            }
+            let prev: u8 = all_lens[idx - 1u64]
+            let rep: u64 = (r.read_bits(2u32)? + 3u32).to_u64()
+            if idx + rep > total_codes {
+                fail .InvalidDeflateStream
+            }
+            let k: u64 = 0u64
+            while k < rep {
+                all_lens[idx] = prev
+                idx += 1u64
+                k += 1u64
+            }
+        } else if sym == 17u32 {
+            let rep: u64 = (r.read_bits(3u32)? + 3u32).to_u64()
+            if idx + rep > total_codes {
+                fail .InvalidDeflateStream
+            }
+            let k: u64 = 0u64
+            while k < rep {
+                all_lens[idx] = 0u8
+                idx += 1u64
+                k += 1u64
+            }
+        } else if sym == 18u32 {
+            let rep: u64 = (r.read_bits(7u32)? + 11u32).to_u64()
+            if idx + rep > total_codes {
+                fail .InvalidDeflateStream
+            }
+            let k: u64 = 0u64
+            while k < rep {
+                all_lens[idx] = 0u8
+                idx += 1u64
+                k += 1u64
+            }
+        } else {
+            fail .InvalidDeflateStream
+        }
+    }
+
+    let lit_lens: [u8; 288] = [0u8; 288]
+    let li: u64 = 0u64
+    while li < hlit {
+        lit_lens[li] = all_lens[li]
+        li += 1u64
+    }
+    let dist_lens: [u8; 32] = [0u8; 32]
+    let di: u64 = 0u64
+    while di < hdist {
+        dist_lens[di] = all_lens[hlit + di]
+        di += 1u64
+    }
+    // RFC 1951: end-of-block symbol 256 must have non-zero code length
+    if lit_lens[256u64] == 0u8 {
+        fail .InvalidDeflateStream
+    }
+    let lit_table: HuffTable = build_huff_table(lit_lens, hlit)?
+    let dist_table: HuffTable = build_huff_table(dist_lens, hdist)?
+    (lit_table, dist_table)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Inflate into Caller-Owned `[u8]` Scratch Slice
+// ---------------------------------------------------------------------------
+
+priv fn inflate_huffman_into_slice(
+    lit_table: HuffTable,
+    dist_table: HuffTable,
+    mut r: DeflateBitReader,
+    mut dst: [u8],
+    mut written: u64,
+    max_out: u64,
+) fails { OsmError } {
+    loop {
+        let sym: u32 = huff_decode(lit_table, mut r)?
+        if sym < 256u32 {
+            let next_len: u64 = checked_add_u64(written, 1u64)?
+            if next_len > max_out {
+                fail .LimitExceeded { limit: max_out, actual: next_len }
+            }
+            if next_len > dst.len() {
+                fail .BufferTooSmall { needed: next_len, provided: dst.len() }
+            }
+            dst[written] = sym.to_u8()
+            written = next_len
+        } else if sym == 256u32 {
+            break
+        } else {
+            let (base_len, extra_len_bits): (u32, u32) = decode_length_base(sym)?
+            let extra_len: u32 = r.read_bits(extra_len_bits)?
+            let match_len: u64 = (base_len + extra_len).to_u64()
+
+            let dist_sym: u32 = huff_decode(dist_table, mut r)?
+            let (base_dist, extra_dist_bits): (u32, u32) = decode_dist_base(dist_sym)?
+            let extra_dist: u32 = r.read_bits(extra_dist_bits)?
+            let dist: u64 = (base_dist + extra_dist).to_u64()
+
+            if dist == 0u64 || dist > written {
+                fail .InvalidDeflateStream
+            }
+            let next_len: u64 = checked_add_u64(written, match_len)?
+            if next_len > max_out {
+                fail .LimitExceeded { limit: max_out, actual: next_len }
+            }
+            if next_len > dst.len() {
+                fail .BufferTooSmall { needed: next_len, provided: dst.len() }
+            }
+            let k: u64 = 0u64
+            while k < match_len {
+                let src_idx: u64 = written - dist
+                dst[written] = dst[src_idx]
+                written += 1u64
+                k += 1u64
+            }
+        }
+    }
+}
+
+priv fn validate_zlib_header(src: [u8]) fails { OsmError } {
+    if src.len() < 6u64 {
+        fail .InvalidZlibHeader
+    }
+    let cmf: u8 = src[0u64]
+    let flg: u8 = src[1u64]
+    let cm: u8 = cmf & 0x0Fu8
+    let cinfo: u8 = cmf >> 4u8
+    if cm != 8u8 || cinfo > 7u8 {
+        fail .InvalidZlibHeader
+    }
+    let check: u32 = (cmf.to_u32() * 256u32) + flg.to_u32()
+    if (check % 31u32) != 0u32 {
+        fail .InvalidZlibHeader
+    }
+    // Preset dictionary (FDICT = bit 5) is not supported in OSM PBF
+    if (flg & 0x20u8) != 0u8 {
+        fail .InvalidZlibHeader
+    }
+}
+
+/// Zero-allocation RFC 1950 ZLIB decompression directly into caller-provided `dst: [u8]`.
+///
+/// Validates the 2-byte ZLIB header, inflates the RFC 1951 DEFLATE payload (stored,
+/// fixed Huffman, or dynamic Huffman) enforcing `max_out`, verifies the trailing
+/// big-endian Adler-32 checksum, and returns the exact number of bytes written.
+pub fn zlib_decompress_into_slice(
+    src: [u8],
+    mut dst: [u8],
+    max_out: u64,
+) -> u64 fails { OsmError } {
+    validate_zlib_header(src)?
+    let r: DeflateBitReader = DeflateBitReader.new(src[2u64..src.len()])
+    let written: u64 = 0u64
+
+    loop {
+        let bfinal: u32 = r.read_bits(1u32)?
+        let btype: u32 = r.read_bits(2u32)?
+        match btype {
+            0u32 => {
+                r.align_to_byte()
+                let len: u16 = r.read_aligned_u16_le()?
+                let nlen: u16 = r.read_aligned_u16_le()?
+                if (len ^ nlen) != 0xFFFFu16 {
+                    fail .InvalidDeflateStream
+                }
+                let count: u64 = len.to_u64()
+                let next_len: u64 = checked_add_u64(written, count)?
+                if next_len > max_out {
+                    fail .LimitExceeded { limit: max_out, actual: next_len }
+                }
+                if next_len > dst.len() {
+                    fail .BufferTooSmall { needed: next_len, provided: dst.len() }
+                }
+                let k: u64 = 0u64
+                while k < count {
+                    dst[written] = r.read_aligned_byte()?
+                    written += 1u64
+                    k += 1u64
+                }
+            }
+            1u32 => {
+                let lit_table: HuffTable = build_fixed_litlen_table()?
+                let dist_table: HuffTable = build_fixed_dist_table()?
+                inflate_huffman_into_slice(lit_table, dist_table, mut r, mut dst, mut written, max_out)?
+            }
+            2u32 => {
+                let (lit_table, dist_table): (HuffTable, HuffTable) = parse_dynamic_tables(mut r)?
+                inflate_huffman_into_slice(lit_table, dist_table, mut r, mut dst, mut written, max_out)?
+            }
+            _ => fail .InvalidDeflateStream,
+        }
+        if bfinal != 0u32 {
+            break
+        }
+    }
+
+    r.align_to_byte()
+    let expected_adler: u32 = r.read_aligned_u32_be()?
+    let actual_adler: u32 = adler32(dst[0u64..written])
+    if actual_adler != expected_adler {
+        fail .Adler32Mismatch { expected: expected_adler, actual: actual_adler }
+    }
+    written
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic `std.bytes.Bytes` Inflate (RFC 1951 + RFC 1950)
+// ---------------------------------------------------------------------------
+
+priv fn inflate_huffman_into_bytes(
+    lit_table: HuffTable,
+    dist_table: HuffTable,
+    mut r: DeflateBitReader,
+    mut out: std.bytes.Bytes,
+    start_offset: u64,
+    max_out: u64,
+) fails { OsmError } {
+    loop {
+        let sym: u32 = huff_decode(lit_table, mut r)?
+        if sym < 256u32 {
+            let written: u64 = out.len() - start_offset
+            if written >= max_out {
+                fail .LimitExceeded { limit: max_out, actual: written + 1u64 }
+            }
+            out.push_byte(sym.to_u8())
+        } else if sym == 256u32 {
+            break
+        } else {
+            let (base_len, extra_len_bits): (u32, u32) = decode_length_base(sym)?
+            let extra_len: u32 = r.read_bits(extra_len_bits)?
+            let match_len: u64 = (base_len + extra_len).to_u64()
+
+            let dist_sym: u32 = huff_decode(dist_table, mut r)?
+            let (base_dist, extra_dist_bits): (u32, u32) = decode_dist_base(dist_sym)?
+            let extra_dist: u32 = r.read_bits(extra_dist_bits)?
+            let dist: u64 = (base_dist + extra_dist).to_u64()
+
+            let written: u64 = out.len() - start_offset
+            if dist == 0u64 || dist > written {
+                fail .InvalidDeflateStream
+            }
+            let next_written: u64 = checked_add_u64(written, match_len)?
+            if next_written > max_out {
+                fail .LimitExceeded { limit: max_out, actual: next_written }
+            }
+            let k: u64 = 0u64
+            while k < match_len {
+                let src_idx: u64 = out.len() - dist
+                let b: u8 = out.view_of()[src_idx]
+                out.push_byte(b)
+                k += 1u64
+            }
+        }
+    }
+}
+
+/// Decompress an RFC 1950 ZLIB stream, appending output into `out` and returning bytes added.
+pub fn zlib_decompress_into(
+    src: [u8],
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) -> u64 fails { OsmError } {
+    validate_zlib_header(src)?
+    let start_offset: u64 = out.len()
+    let r: DeflateBitReader = DeflateBitReader.new(src[2u64..src.len()])
+
+    loop {
+        let bfinal: u32 = r.read_bits(1u32)?
+        let btype: u32 = r.read_bits(2u32)?
+        match btype {
+            0u32 => {
+                r.align_to_byte()
+                let len: u16 = r.read_aligned_u16_le()?
+                let nlen: u16 = r.read_aligned_u16_le()?
+                if (len ^ nlen) != 0xFFFFu16 {
+                    fail .InvalidDeflateStream
+                }
+                let count: u64 = len.to_u64()
+                let written: u64 = out.len() - start_offset
+                let next_written: u64 = checked_add_u64(written, count)?
+                if next_written > max_out {
+                    fail .LimitExceeded { limit: max_out, actual: next_written }
+                }
+                let copied: u64 = 0u64
+                while copied < count && r.bit_count >= 8u32 {
+                    out.push_byte(r.read_aligned_byte()?)
+                    copied += 1u64
+                }
+                let rem: u64 = count - copied
+                if rem > r.data.len() - r.pos {
+                    fail .InvalidDeflateStream
+                }
+                if rem > 0u64 {
+                    out.push_bytes(r.data[r.pos..r.pos + rem])
+                    r.pos += rem
+                }
+            }
+            1u32 => {
+                let lit_table: HuffTable = build_fixed_litlen_table()?
+                let dist_table: HuffTable = build_fixed_dist_table()?
+                inflate_huffman_into_bytes(lit_table, dist_table, mut r, mut out, start_offset, max_out)?
+            }
+            2u32 => {
+                let (lit_table, dist_table): (HuffTable, HuffTable) = parse_dynamic_tables(mut r)?
+                inflate_huffman_into_bytes(lit_table, dist_table, mut r, mut out, start_offset, max_out)?
+            }
+            _ => fail .InvalidDeflateStream,
+        }
+        if bfinal != 0u32 {
+            break
+        }
+    }
+
+    r.align_to_byte()
+    let expected_adler: u32 = r.read_aligned_u32_be()?
+    let view: [u8] = out.view_of()
+    let actual_adler: u32 = adler32(view[start_offset..view.len()])
+    if actual_adler != expected_adler {
+        fail .Adler32Mismatch { expected: expected_adler, actual: actual_adler }
+    }
+    out.len() - start_offset
+}
+
+/// Decompress an RFC 1950 ZLIB stream into a newly allocated `Vec<u8>`.
+pub fn zlib_decompress(src: [u8], max_out: u64) -> Vec<u8> fails { OsmError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = zlib_decompress_into(src, mut out, max_out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood RFC 1950 ZLIB + RFC 1951 DEFLATE Compressor (LZ77 + Fixed Huffman)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DeflateBitWriter {
+    pub bit_buf: u64
+    pub bit_count: u32
+}
+
+priv fn DeflateBitWriter.new() -> DeflateBitWriter {
+    DeflateBitWriter { bit_buf: 0u64, bit_count: 0u32 }
+}
+
+@inline(always)
+priv fn DeflateBitWriter.write_bits(mut w: DeflateBitWriter, val: u32, nbits: u32, mut out: std.bytes.Bytes) {
+    w.bit_buf = w.bit_buf | (val.to_u64() << w.bit_count.to_u64())
+    w.bit_count += nbits
+    while w.bit_count >= 8u32 {
+        out.push_byte((w.bit_buf & 0xFFu64).to_u8())
+        w.bit_buf = w.bit_buf >> 8u64
+        w.bit_count -= 8u32
+    }
+}
+
+priv fn DeflateBitWriter.flush(mut w: DeflateBitWriter, mut out: std.bytes.Bytes) {
+    if w.bit_count > 0u32 {
+        out.push_byte((w.bit_buf & 0xFFu64).to_u8())
+        w.bit_buf = 0u64
+        w.bit_count = 0u32
+    }
+}
+
+@inline(always)
+priv fn reverse_bits(code: u32, nbits: u32) -> u32 {
+    let v: u32 = code
+    let r: u32 = 0u32
+    let i: u32 = 0u32
+    while i < nbits {
+        r = (r << 1u32) | (v & 1u32)
+        v = v >> 1u32
+        i += 1u32
+    }
+    r
+}
+
+@inline
+priv fn write_fixed_litlen(mut w: DeflateBitWriter, sym: u32, mut out: std.bytes.Bytes) {
+    if sym <= 143u32 {
+        let code: u32 = 0x30u32 + sym
+        w.write_bits(reverse_bits(code, 8u32), 8u32, mut out)
+    } else if sym <= 255u32 {
+        let code: u32 = 0x190u32 + (sym - 144u32)
+        w.write_bits(reverse_bits(code, 9u32), 9u32, mut out)
+    } else if sym <= 279u32 {
+        let code: u32 = sym - 256u32
+        w.write_bits(reverse_bits(code, 7u32), 7u32, mut out)
+    } else {
+        let code: u32 = 0xC0u32 + (sym - 280u32)
+        w.write_bits(reverse_bits(code, 8u32), 8u32, mut out)
+    }
+}
+
+priv fn find_length_code(length: u32) -> (u32, u32, u32) {
+    if length >= 258u32 {
+        return (285u32, 0u32, 0u32)
+    }
+    let bases: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+        11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32,
+        35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32,
+        131u32, 163u32, 195u32, 227u32, 258u32,
+    ]
+    let ebits: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let i: u64 = 0u64
+    while i < 28u64 {
+        let base: u32 = bases[i]
+        let eb: u32 = ebits[i]
+        let span: u32 = 1u32 << eb
+        if length >= base && length < base + span {
+            return (257u32 + i.to_u32(), length - base, eb)
+        }
+        i += 1u64
+    }
+    (285u32, 0u32, 0u32)
+}
+
+priv fn find_dist_code(dist: u32) -> (u32, u32, u32) {
+    let bases: [u32; 30] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32,
+        33u32, 49u32, 65u32, 97u32, 129u32, 193u32, 257u32, 385u32, 513u32, 769u32,
+        1025u32, 1537u32, 2049u32, 3073u32, 4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32,
+    ]
+    let ebits: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32,
+        4u32, 4u32, 5u32, 5u32, 6u32, 6u32, 7u32, 7u32, 8u32, 8u32,
+        9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let base: u32 = bases[i]
+        let eb: u32 = ebits[i]
+        let span: u32 = 1u32 << eb
+        if dist >= base && dist < base + span {
+            return (i.to_u32(), dist - base, eb)
+        }
+        i += 1u64
+    }
+    (0u32, 0u32, 0u32)
+}
+
+priv fn write_fixed_match(mut w: DeflateBitWriter, length: u32, dist: u32, mut out: std.bytes.Bytes) {
+    let (len_sym, len_extra_val, len_extra_bits): (u32, u32, u32) = find_length_code(length)
+    write_fixed_litlen(mut w, len_sym, mut out)
+    if len_extra_bits > 0u32 {
+        w.write_bits(len_extra_val, len_extra_bits, mut out)
+    }
+    let (dist_sym, dist_extra_val, dist_extra_bits): (u32, u32, u32) = find_dist_code(dist)
+    w.write_bits(reverse_bits(dist_sym, 5u32), 5u32, mut out)
+    if dist_extra_bits > 0u32 {
+        w.write_bits(dist_extra_val, dist_extra_bits, mut out)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3(data: [u8], pos: u64) -> u64 {
+    let v: u32 = data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+    (((v * 0x1E35_A7BDu32) >> 20u32) & 0x0FFFu32).to_u64()
+}
+
+/// Compress `src` into a raw RFC 1951 DEFLATE stream (LZ77 + Fixed Huffman `BTYPE=01`).
+pub fn deflate_compress_into(src: [u8], mut out: std.bytes.Bytes) {
+    let w: DeflateBitWriter = DeflateBitWriter.new()
+    // BFINAL=1, BTYPE=01 (Fixed Huffman)
+    w.write_bits(1u32, 1u32, mut out)
+    w.write_bits(1u32, 2u32, mut out)
+
+    let n: u64 = src.len()
+    let head: Vec<u32> = Vec.filled(4096u64, 0xFFFF_FFFFu32)
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_dist: u64 = 0u64
+
+        if pos + 3u64 <= n {
+            let h: u64 = hash3(src, pos)
+            let prev_raw: u32 = head[h]
+            head[h] = pos.to_u32()
+            if prev_raw != 0xFFFF_FFFFu32 {
+                let prev: u64 = prev_raw.to_u64()
+                let dist: u64 = pos - prev
+                if dist > 0u64 && dist <= 32768u64 {
+                    let max_l: u64 = if n - pos < 258u64 { n - pos } else { 258u64 }
+                    let l: u64 = 0u64
+                    while l < max_l && src[prev + l] == src[pos + l] {
+                        l += 1u64
+                    }
+                    if l >= 3u64 {
+                        best_len = l
+                        best_dist = dist
+                    }
+                }
+            }
+        }
+
+        if best_len >= 3u64 {
+            write_fixed_match(mut w, best_len.to_u32(), best_dist.to_u32(), mut out)
+            let step: u64 = 1u64
+            while step < best_len {
+                let p: u64 = pos + step
+                if p + 3u64 <= n {
+                    let h2: u64 = hash3(src, p)
+                    head[h2] = p.to_u32()
+                }
+                step += 1u64
+            }
+            pos += best_len
+        } else {
+            write_fixed_litlen(mut w, src[pos].to_u32(), mut out)
+            pos += 1u64
+        }
+    }
+
+    write_fixed_litlen(mut w, 256u32, mut out)
+    w.flush(mut out)
+}
+
+/// Compress `src` into a complete RFC 1950 ZLIB stream (header `0x78 0x9C` + DEFLATE + BE Adler-32).
+pub fn zlib_compress_into(src: [u8], mut out: std.bytes.Bytes) {
+    // CMF = 0x78 (DEFLATE, 32 KiB window), FLG = 0x9C (default compression, FCHECK valid: 0x789C % 31 == 0)
+    out.push_byte(0x78u8)
+    out.push_byte(0x9Cu8)
+    deflate_compress_into(src, mut out)
+    let checksum: u32 = adler32(src)
+    out.push_u32_be(checksum)
+}
+
+/// Compress `src` into a newly allocated RFC 1950 ZLIB `Vec<u8>`.
+pub fn zlib_compress(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    zlib_compress_into(src, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
