@@ -1,7 +1,7 @@
 # `osmpbf` — Pure Blood Zero-Alloc OpenStreetMap PBF (`*.osm.pbf`) Binary Codec
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/osmpbf@v0.1.0 --name osmpbf` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/osmpbf@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, zero-dependency binary reader, zero-allocation streaming decoder, pure-Blood RFC 1950 ZLIB/DEFLATE engine, and canonical writer for the **OpenStreetMap PBF (`*.osm.pbf`)** file format in pure **Blood `v0.0.26`**, inspired by `b-r-u/osmpbf` (`0.3.8`) and the official [OpenStreetMap PBF specification](https://wiki.openstreetmap.org/wiki/PBF_Format) (`fileformat.proto` & `osmformat.proto`).
@@ -167,6 +167,27 @@ let bytes: Vec<u8> = w.finish()?
 - Optional `Blob.lzma_data` (field 4), deprecated `OBSOLETE_bzip2_data` (field 5), `lz4_data` (field 6), and `zstd_data` (field 7) are parsed and classified in `BlobView.compression` and return `OsmError.UnsupportedCompression { kind }` when decoded (matching upstream `b-r-u/osmpbf 0.3.8`, which only decodes `raw` and `zlib_data`).
 - Repeated scalar fields in `osmformat.proto` (`keys`, `vals`, `refs`, `id`, `lat`, `lon`, `keys_vals`, `roles_sid`, `memids`, `types`, `DenseInfo.*`) expect canonical `[packed = true]` wire encoding (`WIRE_LEN`).
 - Disk I/O, `mmap`, and multi-threaded `rayon` dispatch are intentionally omitted so the library remains `caps: []`, `0 unsafe`, and freestanding `wasm32-unknown-unknown` compatible.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `osmpbf` 0.3.8 using identical fixtures, identical FNV-1a 64-bit output checksums (`8169825507091493097`), ABBA interleaving, and `5×` liveness gates. Full harness and all 206 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 202-osmpbf Benchmark Workload (OpenStreetMap PBF `*.osm.pbf` Binary Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.701 ms/call | 0.903 ms/call | **Blood 1.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2132 KiB | 2664 KiB | -20% |
+| **Native ELF binary** (stripped release) | 181.6 KiB | 380.1 KiB | -52% |
+| **Release build time** (cold) | 2.8s | 15.5s | 5.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.962 ms/call | 1.635 ms/call | **Blood 1.70× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 53.9 KiB / **17.3 KiB** | 113.2 KiB / 41.9 KiB | -59% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 37.2 KiB / **13.8 KiB** | 86.1 KiB / 37.4 KiB | -63% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0` (0.99s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.29× faster natively** (`0.701 ms` vs `0.903 ms`) and **Blood is 1.70× faster in WASM32** (-63% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -20% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
