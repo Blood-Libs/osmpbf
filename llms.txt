@@ -26,3 +26,6 @@
 - `proto.blood` (408 LOC, 11 pub fn, 6 pub types)
 - `writer.blood` (726 LOC, 2 pub fn, 11 pub types)
 - `zlib.blood` (901 LOC, 7 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
