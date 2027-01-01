@@ -1,8 +1,18 @@
 # `osmpbf` — Pure Blood Zero-Alloc OpenStreetMap PBF (`*.osm.pbf`) Binary Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/osmpbf@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/osmpbf/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/osmpbf/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/osmpbf@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/osmpbf/](https://blood-libs.github.io/osmpbf/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.701 ms | 0.903 ms | **Blood 1.29× faster** |
+| WASM32 `Oz` gz | 13.8 KiB | 37.4 KiB | -63% |
+| Native ELF / RSS | 181.6 KiB / 2132 KiB | 380.1 KiB / 2664 KiB | -52% ELF |
+| LLVM Tests | 34/34 passed (0.99s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-dependency binary reader, zero-allocation streaming decoder, pure-Blood RFC 1950 ZLIB/DEFLATE engine, and canonical writer for the **OpenStreetMap PBF (`*.osm.pbf`)** file format in pure **Blood `v0.0.26`**, inspired by `b-r-u/osmpbf` (`0.3.8`) and the official [OpenStreetMap PBF specification](https://wiki.openstreetmap.org/wiki/PBF_Format) (`fileformat.proto` & `osmformat.proto`).
 
