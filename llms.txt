@@ -1,0 +1,28 @@
+# osmpbf (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc OpenStreetMap (.osm.pbf) binary map format codec: BlobHeader/Blob, pure ZLIB/DEFLATE, HeaderBlock, DenseNodes, Ways, Relations & OsmPbfWriter
+
+- Version: v0.1.0
+- Package name: osmpbf
+- Install: `blood pkg add github:Blood-Libs/osmpbf@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/osmpbf
+- Docs: https://blood-libs.github.io/osmpbf/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.701 ms vs Rust 0.903 ms (1.29x Rust/Blood)
+- WASM32: Blood 0.962 ms vs Rust 1.635 ms
+- Native ELF: Blood 181.6 KiB vs Rust 380.1 KiB (-52%)
+- Peak RSS: Blood 2132 KiB vs Rust 2664 KiB (-20%)
+
+## Modules (7 source files, 7685 LOC, 55 pub fn)
+- `blob.blood` (467 LOC, 9 pub fn, 5 pub types)
+- `error.blood` (293 LOC, 16 pub fn, 7 pub types)
+- `header.blood` (363 LOC, 2 pub fn, 4 pub types)
+- `primitive.blood` (2422 LOC, 8 pub fn, 32 pub types)
+- `proto.blood` (408 LOC, 11 pub fn, 6 pub types)
+- `writer.blood` (726 LOC, 2 pub fn, 11 pub types)
+- `zlib.blood` (901 LOC, 7 pub fn, 1 pub types)
